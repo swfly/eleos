@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from eleos.core.conversation import ToolCall
+from eleos.core.hypotheses import (
+    HypothesisLibrary,
+    HypothesisRecord,
+    compact_attempt_summary,
+    direction_fingerprint,
+    direction_scope,
+)
+from eleos.core.source_manager import SourceManager
+from eleos.core.tools import ToolExecutor, get_tools_for_state
+from eleos.verifier.checker import Checker
+
+
+def _record() -> HypothesisRecord:
+    return HypothesisRecord(
+        hypothesis_id="session-h0001",
+        session_id="session",
+        sequence=1,
+        target="tests",
+        optimization_mode="build",
+        objective="1.15x",
+        direction="Batch CUDA translation units with a unity build",
+        baseline_time_s=100.0,
+        best_time_s=100.0,
+    )
+
+
+class HypothesisLibraryTests(unittest.TestCase):
+    def test_persists_and_searches_measured_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            path = library.save(_record())
+            initial = json.loads(path.read_text(encoding="utf-8"))
+            created_at = initial["created_at"]
+            self.assertEqual(initial["status"], "proposed")
+            library.save(replace(
+                _record(),
+                status="falsified",
+                candidate_time_s=110.0,
+                description="build failed with duplicate symbols",
+                summary="Tried CUDA unity; duplicate symbols falsified the direction.",
+            ))
+
+            found = library.search("CUDA duplicate", status="falsified")
+
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].hypothesis_id, "session-h0001")
+            self.assertEqual(found[0].candidate_time_s, 110.0)
+            self.assertIn("CUDA unity", found[0].summary)
+            self.assertEqual(found[0].created_at, created_at)
+
+    def test_rejects_unsafe_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            with self.assertRaises(ValueError):
+                library.save(replace(_record(), hypothesis_id="../outside"))
+
+    def test_session_ledger_exposes_compact_scope_and_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            direction = (
+                "src/kernel.cpp ray traversal - Evidence: profiler hotspot - "
+                "Mechanism: reduce redundant traversal"
+            )
+            library.save(replace(
+                _record(),
+                direction=direction,
+                scope=direction_scope(direction),
+                direction_fingerprint=direction_fingerprint(direction),
+                status="falsified",
+                description="no measurable improvement",
+            ))
+
+            ledger = library.session_ledger("session")
+
+            self.assertEqual(len(ledger), 1)
+            self.assertEqual(ledger[0]["scope"], "src/kernel.cpp ray traversal")
+            self.assertEqual(
+                ledger[0]["fingerprint"], direction_fingerprint(direction)
+            )
+            self.assertEqual(ledger[0]["status"], "falsified")
+            self.assertIn("no measurable improvement", ledger[0]["summary"])
+
+    def test_session_ledger_can_return_every_attempt_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            for sequence in range(1, 22):
+                library.save(replace(
+                    _record(),
+                    hypothesis_id=f"session-h{sequence:04d}",
+                    sequence=sequence,
+                    status="falsified",
+                    description=f"result {sequence}",
+                    summary=f"attempt summary {sequence}",
+                ))
+
+            recent = library.session_ledger("session", limit=16)
+            complete = library.session_ledger("session", limit=None)
+
+            self.assertEqual(len(recent), 16)
+            self.assertEqual(len(complete), 21)
+            self.assertEqual(complete[0]["summary"], "attempt summary 1")
+            self.assertEqual(complete[-1]["summary"], "attempt summary 21")
+
+    def test_fallback_attempt_summary_is_bounded_and_carries_both_sides(self) -> None:
+        summary = compact_attempt_summary(
+            "Batch expensive translation units - Evidence: compiler trace",
+            "The build exposed duplicate symbols and the direction was rejected. " * 8,
+        )
+
+        self.assertLessEqual(len(summary), 180)
+        self.assertIn("Batch expensive translation units", summary)
+        self.assertIn("duplicate symbols", summary)
+
+    def test_persists_and_searches_diagnostic_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            library.save(replace(
+                _record(),
+                status="diagnosed",
+                description="instrumentation localized the dominant stage",
+            ))
+
+            found = library.search("dominant stage", status="diagnosed")
+            ledger = library.session_ledger("session")
+
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].status, "diagnosed")
+            self.assertEqual(ledger[0]["status"], "diagnosed")
+
+
+class HypothesisToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_strategize_can_search_and_inspect_library(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = HypothesisLibrary(root)
+            library.save(replace(
+                _record(),
+                status="falsified",
+                description="no measurable improvement",
+            ))
+            executor = ToolExecutor(
+                SourceManager(root),
+                SimpleNamespace(),
+                Checker(),
+                hypothesis_library=library,
+            )
+
+            tool_names = {
+                tool["function"]["name"]
+                for tool in get_tools_for_state("strategize")
+            }
+            self.assertIn("search_hypotheses", tool_names)
+            self.assertIn("inspect_hypothesis", tool_names)
+            search_tool = next(
+                tool for tool in get_tools_for_state("strategize")
+                if tool["function"]["name"] == "search_hypotheses"
+            )
+            self.assertIn(
+                "diagnosed",
+                search_tool["function"]["parameters"]["properties"]["status"]["enum"],
+            )
+
+            search_result = await executor.execute(ToolCall(
+                id="search-history",
+                name="search_hypotheses",
+                arguments={"query": "unity", "status": "falsified"},
+            ))
+            self.assertIn("session-h0001", search_result)
+
+            inspect_result = await executor.execute(ToolCall(
+                id="inspect-history",
+                name="inspect_hypothesis",
+                arguments={"hypothesis_id": "session-h0001"},
+            ))
+            self.assertEqual(json.loads(inspect_result)["status"], "falsified")
+
+
+if __name__ == "__main__":
+    unittest.main()

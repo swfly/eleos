@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and local secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Packaging
+build/
+dist/
+
+# Eleos runtime state and rendered sessions
+.eleos/
+artifacts/
+
+# Local agent/tool indexes
+.agents/
+.codegraph/
+.omo/
+
+# Local source snapshots
+eleos-source-*.zip
+eleos-source-*.sha256
+eleos-*.tar.gz
+
+# Internal development records
+docs/agent-design.md
+docs/autonomy-refactor-progress.md
+docs/live-llm-validation.md
+docs/macos-dedicated-machine.md
+docs/mvp-design.md
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

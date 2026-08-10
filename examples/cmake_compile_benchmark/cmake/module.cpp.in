@@ -1,0 +1,23 @@
+#include "compile_bench/heavy_model.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string_view>
+
+namespace compile_bench {
+
+std::uint64_t module_value_@MODULE_ID@() {
+  constexpr std::array<std::uint64_t, 8> input{
+      @MODULE_ID@ULL,
+      @MODULE_ID@ULL * 3ULL + 1ULL,
+      @MODULE_ID@ULL * 5ULL + 2ULL,
+      @MODULE_ID@ULL * 7ULL + 3ULL,
+      @MODULE_ID@ULL * 11ULL + 5ULL,
+      @MODULE_ID@ULL * 13ULL + 8ULL,
+      @MODULE_ID@ULL * 17ULL + 13ULL,
+      @MODULE_ID@ULL * 19ULL + 21ULL,
+  };
+  return model_checksum<@MODULE_ID@>(input, "generated-component-@MODULE_ID@");
+}
+
+}  // namespace compile_bench
