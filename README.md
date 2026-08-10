@@ -126,7 +126,7 @@ under `.eleos/sessions`, including transcripts and tool results. Treat both prov
 traffic and session archives as potentially sensitive; inspect archives before sharing
 them. Provider usage may incur cost.
 
-## Quick start
+## Install
 
 From a source checkout:
 
@@ -138,9 +138,54 @@ python -m pip install .
 ```
 
 On Windows PowerShell, activate the environment with
-`.\.venv\Scripts\Activate.ps1` instead. Set credentials supported by your LiteLLM
-provider, then select a model that reliably supports tool calling and the context needed
-for repository work:
+`.\.venv\Scripts\Activate.ps1` instead.
+
+## Provider and API key
+
+Eleos does not provide an LLM account, API key, proxy, or bundled offline model. A
+provider and API key are required. Before starting either the TUI or headless mode,
+choose a provider, obtain an API key from that provider, and expose it to the Eleos
+process through environment variables. The `--model` value must use the matching
+LiteLLM provider prefix.
+
+| Provider | Required environment | `--model` form |
+|---|---|---|
+| OpenAI | `OPENAI_API_KEY` | `openai/<model>` |
+| Anthropic | `ANTHROPIC_API_KEY` | `anthropic/<model>` |
+| OpenAI-compatible endpoint | `OPENAI_API_KEY` and `OPENAI_API_BASE` | `openai/<model-id>` |
+
+For example, choose one provider configuration in the same terminal that will launch
+Eleos. Replace every placeholder, including the model name:
+
+```bash
+# OpenAI
+export OPENAI_API_KEY="<your-openai-api-key>"
+
+# Anthropic
+export ANTHROPIC_API_KEY="<your-anthropic-api-key>"
+
+# An OpenAI-compatible service
+export OPENAI_API_KEY="<your-provider-api-key>"
+export OPENAI_API_BASE="https://provider.example/v1"
+```
+
+PowerShell uses `$env:OPENAI_API_KEY = "<key>"`,
+`$env:ANTHROPIC_API_KEY = "<key>"`, and
+`$env:OPENAI_API_BASE = "https://provider.example/v1"`. Other providers use the
+environment variables and model prefixes documented by LiteLLM.
+
+Never paste an API key into the TUI input, an Eleos prompt, a project file, or a command
+argument. Prefer your shell's secret facility or a dedicated low-privilege environment;
+environment variables are inherited by commands launched from that terminal.
+
+The chosen model must reliably support tool calling and enough context for repository
+work. The Observer uses the same model and credentials unless `--observer-model` selects
+another provider/model combination.
+
+## Quick start
+
+After installing Eleos and configuring the provider and API key, start the TUI by
+omitting `--headless`:
 
 ```bash
 python -m eleos /path/to/project --model openai/<model>
@@ -171,8 +216,48 @@ cd ../..
 
 The initial implementation uses trial division up to each candidate value. On the
 development machine it takes about 1.7 seconds for this workload; absolute time will
-vary by machine. Set your provider credentials, replace `<model>` with a tool-capable
-model available through LiteLLM, and run:
+vary by machine.
+
+### Run it in the TUI
+
+With the provider environment variables set, launch the example without `--headless`:
+
+```bash
+python -m eleos \
+  --mode runtime \
+  --run-command "python -B slow_primes.py 20000" \
+  --test-command "python -B -m unittest -q" \
+  --build-input slow_primes.py \
+  --constraint "preserve sum_of_primes(limit) semantics for arbitrary non-negative limits" \
+  --constraint "do not add third-party dependencies" \
+  --benchmark-runs 3 \
+  --min-improvement-percent 5 \
+  --model openai/<model> \
+  examples/slow_primes
+```
+
+PowerShell users can put the command on one line or replace each trailing `\` with a
+backtick. If a session picker appears, choose **New Session**. When the Agent pane asks
+what to optimize or repair, enter this complete request:
+
+```text
+Optimize slow_primes.py. Measure the exact workload that sums all primes below 20000
+and make it at least 3x faster. Preserve the printed result and the general
+sum_of_primes(limit) behavior for arbitrary non-negative limits. Keep the existing unit
+tests passing and do not add third-party dependencies.
+```
+
+Init then shows repository and provider progress, submits and renders the exact
+`SESSION_PROPOSAL`, and runs preflight automatically. No confirmation click is required.
+Once Agent work starts, ordinary text in the Agent input is queued as context for the
+next model request; `/reject reason` rejects and rolls back the active direction. The
+Observer input or `/ask question` can explain recorded evidence but cannot change the
+source or acceptance decision. Press `F2` to inspect the current model context.
+
+### Run it headless
+
+For the same test without Textual, keep the provider variables set and pass the complete
+objective on the command line:
 
 ```bash
 python -m eleos --headless \
