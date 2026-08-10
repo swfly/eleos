@@ -150,6 +150,86 @@ Describe the target, representative workload, objective, constraints, and correc
 requirements. Eleos inspects the project, presents `SESSION_PROPOSAL`, and automatically
 runs the contract preflight.
 
+## End-to-end optimization example
+
+The repository includes a deliberately naive prime-summing program and semantic tests
+under `examples/slow_primes`. This example exercises LLM-authored init, automatic
+preflight, transactional editing, candidate measurement, correctness validation,
+acceptance, and session reporting.
+
+First verify the unoptimized project from the repository root:
+
+```bash
+cd examples/slow_primes
+python -B slow_primes.py 20000
+# 21171191
+
+python -B -m unittest -q
+# Ran 2 tests ... OK
+cd ../..
+```
+
+The initial implementation uses trial division up to each candidate value. On the
+development machine it takes about 1.7 seconds for this workload; absolute time will
+vary by machine. Set your provider credentials, replace `<model>` with a tool-capable
+model available through LiteLLM, and run:
+
+```bash
+python -m eleos --headless \
+  --mode runtime \
+  --target slow_primes.py \
+  --workload "sum all primes below 20000" \
+  --objective "Make the exact workload at least 3x faster" \
+  --run-command "python -B slow_primes.py 20000" \
+  --test-command "python -B -m unittest -q" \
+  --build-input slow_primes.py \
+  --constraint "preserve sum_of_primes(limit) semantics for arbitrary non-negative limits" \
+  --constraint "do not add third-party dependencies" \
+  --benchmark-runs 3 \
+  --min-improvement-percent 5 \
+  --model openai/<model> \
+  examples/slow_primes
+```
+
+The run should proceed through these mechanically visible stages:
+
+1. Init inspects the example, runner-verifies the proposed commands, and prints a
+   `SESSION_PROPOSAL` that times `python -B slow_primes.py 20000`, preserves stdout
+   `21171191`, and runs the unit tests as validation.
+2. Automatic preflight executes that exact contract and records the baseline. It is
+   reused as the initial Agent evidence rather than immediately benchmarked again.
+3. Agent investigates and edits `slow_primes.py` transactionally. Each candidate must
+   keep exact stdout, pass both unit tests, exceed the 5% per-candidate threshold, and
+   contribute toward the 3x session objective.
+4. On success, Eleos prints `Done. Best: ... (...x speedup)` and writes the final report
+   into the example's `.eleos` session archive. If the model cannot produce a verified
+   improvement, Eleos retains the original or last verified source and reports the
+   blocker instead of accepting an unverified edit.
+
+Inspect the accepted result and its evidence:
+
+```bash
+git diff -- examples/slow_primes/slow_primes.py
+python -B examples/slow_primes/slow_primes.py 20000
+python -B -m unittest discover -s examples/slow_primes -q
+python -m eleos examples/slow_primes --list-sessions
+
+# Substitute the session ID reported above.
+python scripts/render_session.py \
+  examples/slow_primes/.eleos/sessions/<session-id> \
+  --output session.html
+```
+
+To repeat the demonstration from the deliberately slow baseline:
+
+```bash
+git restore -- examples/slow_primes/slow_primes.py
+```
+
+LLM decisions and measured speedups are intentionally not deterministic. The fixed
+parts of this test are the workload, correctness output, validation suite, acceptance
+rules, transaction behavior, and archived evidence.
+
 A repair request is ordinary natural language; no exit code is required:
 
 ```text
