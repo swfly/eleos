@@ -548,6 +548,7 @@ class SetupAssistant:
         self,
         project_dir: Path,
         model: str = "gpt-4o-mini",
+        reasoning_effort: str | None = None,
         cache_enabled: bool = True,
         plan_overrides: PlanOverrides | None = None,
         optimization_mode: OptimizationMode | None = None,
@@ -558,6 +559,7 @@ class SetupAssistant:
     ) -> None:
         self.project_dir = project_dir.resolve()
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self.inventory = ProjectInventory(self.project_dir)
         self.plan_overrides = plan_overrides or PlanOverrides()
         self.optimization_mode = optimization_mode
@@ -1254,6 +1256,7 @@ class SetupAssistant:
                     tools=active_tools,
                     temperature=0.2,
                     drop_params=True,
+                    reasoning_effort=self.reasoning_effort,
                 )
             except Exception as error:
                 self._emit_progress(SetupProgress(
@@ -1507,6 +1510,7 @@ class SetupAssistant:
             workload=detector.workload,
             objective=detector.objective,
             model=self.model,
+            reasoning_effort=self.reasoning_effort,
             plan_overrides=self.plan_overrides,
             optimization_mode=detector.mode,
             constraints=constraints,

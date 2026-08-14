@@ -40,6 +40,8 @@ class EngineConfig:
     objective: str = "2x speedup"
     model: str = "gpt-4o-mini"
     observer_model: str | None = None
+    reasoning_effort: str | None = None
+    observer_reasoning_effort: str | None = None
     cache_enabled: bool = True
     plan_overrides: PlanOverrides = field(default_factory=PlanOverrides)
     benchmark_runs: int = 0
@@ -102,6 +104,20 @@ class EngineSession:
                 or raw_config.get("model")
                 or "gpt-4o-mini"
             ),
+            reasoning_effort=(
+                str(raw_config["reasoning_effort"])
+                if raw_config.get("reasoning_effort") is not None
+                else None
+            ),
+            observer_reasoning_effort=(
+                str(raw_config["observer_reasoning_effort"])
+                if raw_config.get("observer_reasoning_effort") is not None
+                else (
+                    str(raw_config["reasoning_effort"])
+                    if raw_config.get("reasoning_effort") is not None
+                    else None
+                )
+            ),
             cache_enabled=bool(raw_config.get("cache_enabled", True)),
             benchmark_runs=int(raw_config.get("benchmark_runs", 0)),
             minimum_improvement=float(raw_config.get("minimum_improvement", 0.01)),
@@ -128,6 +144,7 @@ class EngineSession:
             workload=contract.workload if contract is not None else self.config.workload,
             objective=contract.objective if contract is not None else self.config.objective,
             model=self.config.model,
+            reasoning_effort=self.config.reasoning_effort,
             project_dir=self.config.project_dir,
             events=self.events,
             cache_enabled=self.config.cache_enabled,
@@ -163,6 +180,11 @@ class EngineSession:
             resume_checkpoint=self._resume_checkpoint,
             user_input=self.user_input,
             observer_model=self.config.observer_model or self.config.model,
+            observer_reasoning_effort=(
+                self.config.observer_reasoning_effort
+                if self.config.observer_reasoning_effort is not None
+                else self.config.reasoning_effort
+            ),
         )
 
     async def prepare(self) -> Agent:
@@ -194,6 +216,11 @@ class EngineSession:
         """Reject the active branch direction, returning its label when accepted."""
         agent = await self.prepare()
         return agent.reject_current_direction(reason)
+
+    async def request_finish(self, reason: str = "") -> str | None:
+        """Finish normally from the last accepted source baseline."""
+        agent = await self.prepare()
+        return agent.request_finish(reason)
 
     async def resume_provider(self) -> bool:
         """Resume an Agent request paused after provider reconnect failures."""

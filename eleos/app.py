@@ -58,6 +58,8 @@ class EleosApp(App):
         project_dir: Path,
         model: str = "gpt-4o-mini",
         observer_model: str | None = None,
+        reasoning_effort: str | None = None,
+        observer_reasoning_effort: str | None = None,
         cache_enabled: bool = True,
         plan_overrides: PlanOverrides | None = None,
         benchmark_runs: int = 0,
@@ -72,6 +74,12 @@ class EleosApp(App):
         self._project_dir = project_dir
         self._model = model
         self._observer_model = observer_model or model
+        self._reasoning_effort = reasoning_effort
+        self._observer_reasoning_effort = (
+            observer_reasoning_effort
+            if observer_reasoning_effort is not None
+            else reasoning_effort
+        )
         self._cache_enabled = cache_enabled
         self._plan_overrides = plan_overrides or PlanOverrides()
         self._benchmark_runs = benchmark_runs
@@ -88,6 +96,7 @@ class EleosApp(App):
             else SetupAssistant(
                 project_dir,
                 model=model,
+                reasoning_effort=reasoning_effort,
                 cache_enabled=cache_enabled,
                 plan_overrides=self._plan_overrides,
                 optimization_mode=optimization_mode,
@@ -99,9 +108,10 @@ class EleosApp(App):
         )
 
     def compose(self) -> ComposeResult:
+        log_dir = self._project_dir / ".eleos"
         with Horizontal(id="main-layout"):
-            yield DialogZone(id="dialog")
-            yield ObserverZone(id="observer")
+            yield DialogZone(log_dir=log_dir, id="dialog")
+            yield ObserverZone(log_dir=log_dir, id="observer")
             yield Dashboard(id="dashboard")
             yield ContextPane(id="context")
 
@@ -205,6 +215,8 @@ class EleosApp(App):
         config = replace(
             config,
             observer_model=self._observer_model,
+            reasoning_effort=self._reasoning_effort,
+            observer_reasoning_effort=self._observer_reasoning_effort,
             cache_enabled=self._cache_enabled,
             plan_overrides=self._plan_overrides,
             benchmark_runs=self._benchmark_runs,
@@ -288,9 +300,14 @@ class EleosApp(App):
                 f"{progress.elapsed_s:.1f}s ({progress.result_preview})."
             )
         elif progress.kind == "provider_paused":
+            attempt_word = "attempt" if progress.result_chars == 1 else "attempts"
+            detail = (
+                f":\n{progress.result_preview}"
+                if progress.result_preview else ""
+            )
             text = (
-                f"Init: provider unavailable after {progress.result_chars} "
-                "attempts; enter any message to retry."
+                f"Init: provider request paused after {progress.result_chars} "
+                f"{attempt_word}{detail}\nEnter any message to retry."
             )
         else:
             return
@@ -342,6 +359,18 @@ class EleosApp(App):
                 )
             reason = event.value[len("/reject"):].strip()
             asyncio.create_task(self._reject_direction(reason))
+            return
+
+        if self._engine is not None and (
+            event.value.lower() == "/finish"
+            or event.value.lower().startswith("/finish ")
+        ):
+            if self.is_mounted:
+                self.query_one("#dialog", DialogZone).post_log(
+                    event.value, role="user"
+                )
+            reason = event.value[len("/finish"):].strip()
+            asyncio.create_task(self._finish_session(reason))
             return
 
         if event.value.lower() == "/ask" or event.value.lower().startswith("/ask "):
@@ -409,6 +438,20 @@ class EleosApp(App):
             return
         dialog.post_log(
             f"Rejecting current direction: {direction[:160]}", role="system"
+        )
+
+    async def _finish_session(self, reason: str) -> None:
+        assert self._engine is not None
+        direction = await self._engine.request_finish(reason)
+        dialog = self.query_one("#dialog", DialogZone)
+        detail = (
+            f" Current direction will be rolled back: {direction[:160]}"
+            if direction else ""
+        )
+        dialog.post_log(
+            "Finish requested. Eleos will keep the last accepted source baseline "
+            f"and generate the final report.{detail}",
+            role="system",
         )
 
     async def _resume_provider(self) -> None:

@@ -182,7 +182,9 @@ cannot be represented reliably as one argv element; it does not enable an implic
 - A branch-level `blocked` result ends only that direction and becomes evidence for the
   next strategy request. Only strategy may declare the session globally blocked after
   considering the retained evidence and remaining alternatives.
-- Each provider attempt has a finite timeout (`ELEOS_LLM_TIMEOUT_S`, default 180s).
+- Each provider attempt consumes a streaming response with a finite initial-response and
+  between-chunk inactivity timeout (`ELEOS_LLM_TIMEOUT_S`, default 180s) plus a hard
+  total timeout (`ELEOS_LLM_TOTAL_TIMEOUT_S`, default 1800s).
   Transient transport, timeout, throttling, and 5xx failures reconnect with capped
   exponential backoff for one small automatic burst (three calls by default). If that
   burst fails, the live workflow pauses without ending its branch or session and waits
@@ -284,7 +286,8 @@ rg -n -i 'projectkind|projectdetector|cleanbuild|testprotocol' eleos
 
 Any result that selects behavior from a project type is a design regression.
 
-For slow compatible providers, `ELEOS_LLM_TIMEOUT_S` may raise the per-call timeout.
+For slow compatible providers, `ELEOS_LLM_TIMEOUT_S` may raise the inactivity timeout
+and `ELEOS_LLM_TOTAL_TIMEOUT_S` may raise the total stream timeout.
 Headless mode must print an init status line before inventory or provider work begins.
 
 ## Logs

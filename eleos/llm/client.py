@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 from dataclasses import dataclass, field
@@ -12,11 +13,13 @@ from typing import Any, Callable
 from eleos.cache import InterProcessFileLock, PersistentCache
 
 
-_LLM_REQUEST_SCHEMA = 5
+_LLM_REQUEST_SCHEMA = 7
 _DEFAULT_REQUEST_TIMEOUT_S = 180.0
+_DEFAULT_TOTAL_TIMEOUT_S = 1_800.0
 _DEFAULT_RECONNECT_INITIAL_S = 1.0
 _DEFAULT_RECONNECT_MAX_S = 30.0
 _DEFAULT_RECONNECT_ATTEMPTS = 3
+_FIRST_CHUNK_TIMEOUT_MULTIPLIER = 1.5
 _PROVIDER_IDENTITY_ENV = (
     "OPENAI_API_BASE",
     "OPENAI_BASE_URL",
@@ -57,6 +60,11 @@ class ProviderReconnect:
     attempt: int
     delay_s: float
     error: str
+    first_chunk_timeout_s: float | None = None
+
+
+class FirstChunkTimeoutError(TimeoutError):
+    """The provider produced no response data before the adaptive deadline."""
 
 
 class ProviderUnavailableError(ConnectionError):
@@ -150,6 +158,9 @@ class CachedLLMClient:
         enabled: bool = True,
         request_timeout_s: float | None = None,
         reconnect_callback: Callable[[ProviderReconnect], None] | None = None,
+        total_timeout_s: float | None = None,
+        first_chunk_timeout_s: float | None = None,
+        first_chunk_timeout_callback: Callable[[float], None] | None = None,
     ) -> None:
         self.cache = PersistentCache(project_dir / ".eleos" / "cache", enabled=enabled)
         if request_timeout_s is None:
@@ -163,6 +174,21 @@ class CachedLLMClient:
         if request_timeout_s <= 0:
             raise ValueError("LLM request timeout must be positive")
         self.request_timeout_s = request_timeout_s
+        if total_timeout_s is None:
+            total_timeout_s = _positive_env_float(
+                "ELEOS_LLM_TOTAL_TIMEOUT_S", _DEFAULT_TOTAL_TIMEOUT_S
+            )
+        if total_timeout_s <= 0:
+            raise ValueError("LLM total timeout must be positive")
+        self.total_timeout_s = total_timeout_s
+        if first_chunk_timeout_s is None:
+            first_chunk_timeout_s = request_timeout_s
+        if first_chunk_timeout_s <= 0:
+            raise ValueError("LLM first-chunk timeout must be positive")
+        self.first_chunk_timeout_s = min(
+            max(request_timeout_s, first_chunk_timeout_s), total_timeout_s
+        )
+        self.first_chunk_timeout_callback = first_chunk_timeout_callback
         self.reconnect_initial_s = _positive_env_float(
             "ELEOS_LLM_RECONNECT_INITIAL_S", _DEFAULT_RECONNECT_INITIAL_S
         )
@@ -187,7 +213,12 @@ class CachedLLMClient:
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.0,
         drop_params: bool = True,
+        reasoning_effort: str | None = None,
     ) -> CompletionResult:
+        if reasoning_effort is not None:
+            reasoning_effort = reasoning_effort.strip()
+            if not reasoning_effort:
+                raise ValueError("reasoning_effort cannot be empty")
         material = {
             "request_schema": _LLM_REQUEST_SCHEMA,
             "model": model,
@@ -195,7 +226,8 @@ class CachedLLMClient:
             "tools": tools or [],
             "temperature": temperature,
             "drop_params": drop_params,
-            "stream": False,
+            "reasoning_effort": reasoning_effort,
+            "stream": True,
             "provider": {
                 name: os.environ[name]
                 for name in _PROVIDER_IDENTITY_ENV
@@ -218,24 +250,29 @@ class CachedLLMClient:
             if cached is not None:
                 return self._result_from_cache(cached)
 
+            provider_request = {
+                "model": model,
+                "messages": messages,
+                # Preserve an explicit empty tool list. Anthropic-compatible
+                # providers require the `tools` field after tool use.
+                "tools": tools,
+                "temperature": temperature,
+                "drop_params": drop_params,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "timeout": self.first_chunk_timeout_s,
+                # Some compatible providers ignore LiteLLM's top-level stream flag.
+                "extra_body": {"stream": True},
+            }
+            if reasoning_effort is not None:
+                provider_request["reasoning_effort"] = reasoning_effort
+
             reconnects = 0
             while True:
                 try:
-                    response = await asyncio.wait_for(
-                        _provider_completion(
-                            model=model,
-                            messages=messages,
-                            # Preserve an explicit empty tool list. Anthropic-compatible
-                            # providers require the `tools` field after tool use.
-                            tools=tools,
-                            temperature=temperature,
-                            drop_params=drop_params,
-                            stream=False,
-                            timeout=self.request_timeout_s,
-                            # Some compatible providers default an omitted field to SSE.
-                            extra_body={"stream": False},
-                        ),
-                        timeout=self.request_timeout_s,
+                    provider_request["timeout"] = self.first_chunk_timeout_s
+                    content, tool_calls, usage = await self._complete_once(
+                        provider_request
                     )
                     break
                 except asyncio.CancelledError:
@@ -243,6 +280,10 @@ class CachedLLMClient:
                 except BaseException as error:
                     if not is_transient_provider_error(error):
                         raise
+                    next_first_chunk_timeout_s = None
+                    if isinstance(error, FirstChunkTimeoutError):
+                        self._increase_first_chunk_timeout()
+                        next_first_chunk_timeout_s = self.first_chunk_timeout_s
                     reconnects += 1
                     if reconnects >= self.reconnect_attempts:
                         raise ProviderUnavailableError(
@@ -256,7 +297,12 @@ class CachedLLMClient:
                         f"{type(error).__name__}: {error}" if str(error)
                         else type(error).__name__
                     )
-                    notice = ProviderReconnect(reconnects, delay, detail)
+                    notice = ProviderReconnect(
+                        reconnects,
+                        delay,
+                        detail,
+                        next_first_chunk_timeout_s,
+                    )
                     _LOG.warning(
                         "LLM provider unavailable; reconnecting in %.1fs (%s)",
                         delay,
@@ -268,49 +314,230 @@ class CachedLLMClient:
                         except Exception:
                             pass
                     await asyncio.sleep(delay)
-            message = response.choices[0].message
-            tool_calls = []
-            for call in getattr(message, "tool_calls", None) or []:
-                tool_calls.append(
-                    {
-                        "id": call.id,
-                        "name": call.function.name,
-                        "arguments": call.function.arguments,
-                    }
-                )
-            usage: dict[str, int] = {}
-            response_usage = getattr(response, "usage", None)
-            if response_usage:
-                for name in (
-                    "prompt_tokens", "completion_tokens", "total_tokens",
-                    "cache_read_input_tokens", "cache_creation_input_tokens",
-                ):
-                    value = getattr(response_usage, name, None)
-                    if value is not None:
-                        usage[name] = value
-                prompt_details = getattr(
-                    response_usage, "prompt_tokens_details", None
-                )
-                if isinstance(prompt_details, dict):
-                    cached_prompt_tokens = prompt_details.get("cached_tokens")
-                else:
-                    cached_prompt_tokens = getattr(
-                        prompt_details, "cached_tokens", None
-                    )
-                if isinstance(cached_prompt_tokens, int):
-                    usage["cached_prompt_tokens"] = cached_prompt_tokens
             value = {
-                "content": message.content,
+                "content": content,
                 "tool_calls": tool_calls,
                 "usage": usage,
             }
             self.cache.put("llm", material, value)
             return CompletionResult(
-                content=message.content,
+                content=content,
                 tool_calls=tool_calls,
                 usage=usage,
                 cache_hit=False,
             )
+
+    async def _complete_once(
+        self, provider_request: dict[str, Any]
+    ) -> tuple[str | None, list[dict[str, Any]], dict[str, int]]:
+        """Consume one provider attempt, bounding silence and total stream time."""
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        initial_timeout = min(self.first_chunk_timeout_s, self.total_timeout_s)
+        try:
+            response = await asyncio.wait_for(
+                _provider_completion(**provider_request), timeout=initial_timeout
+            )
+        except asyncio.TimeoutError as error:
+            error_type = (
+                FirstChunkTimeoutError
+                if self.first_chunk_timeout_s < self.total_timeout_s
+                else TimeoutError
+            )
+            raise error_type(
+                f"LLM provider produced no response within {initial_timeout:g}s"
+            ) from error
+
+        remaining_s = self.total_timeout_s - (loop.time() - started_at)
+        if remaining_s <= 0:
+            await self._close_stream(response)
+            raise TimeoutError(
+                f"LLM provider exceeded the {self.total_timeout_s:g}s total timeout"
+            )
+        if not hasattr(response, "__aiter__"):
+            return self._parse_complete_response(response)
+        return await self._consume_stream(
+            response,
+            remaining_s,
+            first_chunk_timeout_s=self.first_chunk_timeout_s,
+        )
+
+    async def _consume_stream(
+        self,
+        stream: Any,
+        total_timeout_s: float,
+        *,
+        first_chunk_timeout_s: float,
+    ) -> tuple[str | None, list[dict[str, Any]], dict[str, int]]:
+        content_parts: list[str] = []
+        accumulated_calls: dict[int, dict[str, list[str]]] = {}
+        usage: dict[str, int] = {}
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        iterator = stream.__aiter__()
+        received_chunk = False
+        try:
+            while True:
+                remaining_s = total_timeout_s - (loop.time() - started_at)
+                if remaining_s <= 0:
+                    raise TimeoutError(
+                        f"LLM stream exceeded the {self.total_timeout_s:g}s total timeout"
+                    )
+                idle_timeout_s = (
+                    self.request_timeout_s
+                    if received_chunk else first_chunk_timeout_s
+                )
+                wait_s = min(idle_timeout_s, remaining_s)
+                try:
+                    chunk = await asyncio.wait_for(anext(iterator), timeout=wait_s)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError as error:
+                    if remaining_s <= idle_timeout_s:
+                        detail = (
+                            f"LLM stream exceeded the {self.total_timeout_s:g}s "
+                            "total timeout"
+                        )
+                    else:
+                        detail = (
+                            "LLM stream produced no data for "
+                            f"{idle_timeout_s:g}s"
+                        )
+                    error_type = (
+                        FirstChunkTimeoutError
+                        if not received_chunk and remaining_s > idle_timeout_s
+                        else TimeoutError
+                    )
+                    raise error_type(detail) from error
+
+                received_chunk = True
+
+                chunk_usage = self._usage_from_response(chunk)
+                if chunk_usage:
+                    usage.update(chunk_usage)
+                choices = self._field(chunk, "choices", []) or []
+                if not choices:
+                    continue
+                delta = self._field(choices[0], "delta")
+                if delta is None:
+                    continue
+                content = self._field(delta, "content")
+                if isinstance(content, str):
+                    content_parts.append(content)
+                for position, call in enumerate(
+                    self._field(delta, "tool_calls", []) or []
+                ):
+                    raw_index = self._field(call, "index")
+                    index = raw_index if isinstance(raw_index, int) else position
+                    parts = accumulated_calls.setdefault(index, {
+                        "id": [], "name": [], "arguments": [],
+                    })
+                    self._append_fragment(parts["id"], self._field(call, "id"))
+                    function = self._field(call, "function")
+                    if function is not None:
+                        self._append_fragment(
+                            parts["name"], self._field(function, "name")
+                        )
+                        self._append_fragment(
+                            parts["arguments"], self._field(function, "arguments")
+                        )
+        finally:
+            await self._close_stream(stream)
+
+        tool_calls = [
+            {
+                "id": "".join(parts["id"]),
+                "name": "".join(parts["name"]),
+                "arguments": "".join(parts["arguments"]),
+            }
+            for _index, parts in sorted(accumulated_calls.items())
+        ]
+        return "".join(content_parts) if content_parts else None, tool_calls, usage
+
+    @classmethod
+    def _parse_complete_response(
+        cls, response: Any
+    ) -> tuple[str | None, list[dict[str, Any]], dict[str, int]]:
+        """Accept a complete response if a compatible provider ignores streaming."""
+        choices = cls._field(response, "choices", []) or []
+        if not choices:
+            raise ValueError("LLM provider response contained no choices")
+        message = cls._field(choices[0], "message")
+        if message is None:
+            raise ValueError("LLM provider response contained no message")
+        tool_calls = []
+        for call in cls._field(message, "tool_calls", []) or []:
+            function = cls._field(call, "function")
+            tool_calls.append({
+                "id": cls._field(call, "id", ""),
+                "name": cls._field(function, "name", ""),
+                "arguments": cls._field(function, "arguments", ""),
+            })
+        content = cls._field(message, "content")
+        return (
+            content if isinstance(content, str) else None,
+            tool_calls,
+            cls._usage_from_response(response),
+        )
+
+    @classmethod
+    def _usage_from_response(cls, response: Any) -> dict[str, int]:
+        response_usage = cls._field(response, "usage")
+        if not response_usage:
+            return {}
+        usage: dict[str, int] = {}
+        for name in (
+            "prompt_tokens", "completion_tokens", "total_tokens",
+            "cache_read_input_tokens", "cache_creation_input_tokens",
+        ):
+            value = cls._field(response_usage, name)
+            if isinstance(value, int):
+                usage[name] = value
+        prompt_details = cls._field(response_usage, "prompt_tokens_details")
+        cached_prompt_tokens = cls._field(prompt_details, "cached_tokens")
+        if isinstance(cached_prompt_tokens, int):
+            usage["cached_prompt_tokens"] = cached_prompt_tokens
+        return usage
+
+    @staticmethod
+    def _field(value: Any, name: str, default: Any = None) -> Any:
+        if isinstance(value, dict):
+            return value.get(name, default)
+        return getattr(value, name, default)
+
+    @staticmethod
+    def _append_fragment(parts: list[str], fragment: Any) -> None:
+        if isinstance(fragment, str) and fragment:
+            parts.append(fragment)
+
+    @staticmethod
+    async def _close_stream(stream: Any) -> None:
+        close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+        if close is None:
+            return
+        try:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            _LOG.debug("Failed to close LLM response stream", exc_info=True)
+
+    def _increase_first_chunk_timeout(self) -> None:
+        increased = min(
+            self.total_timeout_s,
+            self.first_chunk_timeout_s * _FIRST_CHUNK_TIMEOUT_MULTIPLIER,
+        )
+        if increased <= self.first_chunk_timeout_s:
+            return
+        self.first_chunk_timeout_s = increased
+        if self.first_chunk_timeout_callback is not None:
+            try:
+                self.first_chunk_timeout_callback(increased)
+            except Exception:
+                _LOG.warning(
+                    "Failed to persist adaptive LLM first-chunk timeout",
+                    exc_info=True,
+                )
 
     @staticmethod
     def _valid_cache_value(value: object) -> bool:

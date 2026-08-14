@@ -48,6 +48,8 @@ class RestoreMaintenanceCLITests(unittest.TestCase):
         self.assertIn("--context-file PATH", output)
         self.assertIn("--reset-path RESET_PATH", output)
         self.assertIn("--trial-timeout-s TRIAL_TIMEOUT_S", output)
+        self.assertIn("--reasoning-effort EFFORT", output)
+        self.assertIn("--observer-reasoning-effort EFFORT", output)
 
     def test_headless_omitted_mode_and_target_are_left_for_init_to_infer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -60,6 +62,25 @@ class RestoreMaintenanceCLITests(unittest.TestCase):
             self.assertEqual(run.await_count, 1)
             self.assertIsNone(run.await_args.kwargs["optimization_mode"])
             self.assertIsNone(run.await_args.kwargs["target"])
+            self.assertIsNone(run.await_args.kwargs["reasoning_effort"])
+            self.assertIsNone(run.await_args.kwargs["observer_reasoning_effort"])
+
+    def test_headless_reasoning_effort_is_forwarded_and_inherited(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(sys, "argv", [
+                    "eleos", "--headless", directory,
+                    "--model", "openai/gpt-5.6-sol",
+                    "--reasoning-effort", "max",
+                ]),
+                patch("eleos.__main__._run_headless", new_callable=AsyncMock) as run,
+            ):
+                main()
+
+            self.assertEqual(run.await_args.kwargs["reasoning_effort"], "max")
+            self.assertEqual(
+                run.await_args.kwargs["observer_reasoning_effort"], "max"
+            )
 
     def test_context_files_accept_utf8_bom_and_preserve_source(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

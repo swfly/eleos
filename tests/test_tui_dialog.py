@@ -11,6 +11,8 @@ from textual.widgets import Input, RichLog
 
 from eleos.ui.dashboard import Dashboard
 from eleos.ui.dialog import DialogZone, ObserverZone
+from eleos.app import EleosApp
+from eleos.engine.setup import SetupProgress
 from eleos.messages import AgentState, OptimizationState
 
 
@@ -33,6 +35,31 @@ class _LayoutHost(App):
 
 
 class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_app_logs_provider_failure_detail_under_target_project(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            class UIOnlyApp(EleosApp):
+                def on_mount(self) -> None:
+                    pass
+
+            app = UIOnlyApp(root)
+            async with app.run_test(size=(120, 30)) as pilot:
+                app._show_setup_progress(SetupProgress(
+                    kind="provider_paused",
+                    request_sequence=1,
+                    phase="contract discovery",
+                    result_chars=1,
+                    result_preview="AuthenticationError: invalid API key [REDACTED]",
+                ))
+                await pilot.pause()
+
+            session_log = root / ".eleos" / "session.log"
+            self.assertTrue(session_log.is_file())
+            content = session_log.read_text(encoding="utf-8")
+            self.assertIn("provider request paused after 1 attempt", content)
+            self.assertIn("AuthenticationError: invalid API key [REDACTED]", content)
+
     async def test_agent_and_observer_are_independent_conversations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             app = _LayoutHost()
@@ -85,7 +112,11 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mouse_wheel_scrolls_the_log(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            app = _DialogHost()
+            class UIOnlyApp(EleosApp):
+                def on_mount(self) -> None:
+                    pass
+
+            app = UIOnlyApp(Path(directory))
             async with app.run_test(size=(60, 14)) as pilot:
                 dialog = app.query_one(DialogZone)
                 dialog._log_file = Path(directory) / "session.log"
@@ -115,6 +146,50 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 self.assertGreater(log.scroll_y, 0)
+
+    async def test_long_log_keeps_native_scrollbar_mouse_operable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            class UIOnlyApp(EleosApp):
+                def on_mount(self) -> None:
+                    pass
+
+            app = UIOnlyApp(Path(directory))
+            async with app.run_test(size=(120, 30)) as pilot:
+                dialog = app.query_one(DialogZone)
+                dialog._log_file = Path(directory) / "session.log"
+                log = dialog.query_one("#dialog-log", RichLog)
+                for index in range(2_500):
+                    dialog.post_log(f"line {index}")
+                await pilot.pause()
+
+                self.assertGreaterEqual(len(log.lines), 2_000)
+                self.assertLessEqual(len(log.lines), 2_500)
+                scrollbar = log.vertical_scrollbar
+                self.assertEqual(scrollbar.size.width, 3)
+
+                log.scroll_home(animate=False)
+                await pilot.pause()
+                await pilot.click(
+                    scrollbar, offset=(0, scrollbar.size.height - 1)
+                )
+                await pilot.pause()
+                self.assertGreater(log.scroll_y, 0)
+
+                log.scroll_home(animate=False)
+                await pilot.pause()
+                await pilot.mouse_down(scrollbar, offset=(0, 0))
+                await pilot._post_mouse_events(
+                    [events.MouseMove],
+                    widget=scrollbar,
+                    offset=(0, scrollbar.size.height - 2),
+                    button=1,
+                )
+                await pilot.mouse_up(
+                    scrollbar, offset=(0, scrollbar.size.height - 2)
+                )
+                await pilot.pause()
+
+                self.assertGreater(log.scroll_y, log.max_scroll_y / 2)
 
     async def test_log_append_preserves_view_when_user_scrolled_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

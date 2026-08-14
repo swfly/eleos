@@ -63,6 +63,8 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                 objective="2x speedup",
                 model="worker-test",
                 observer_model="observer-test",
+                reasoning_effort="max",
+                observer_reasoning_effort="high",
                 project_dir=root,
                 session_contract=contract,
                 execution_plan=plan,
@@ -93,6 +95,7 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                 "preserved safe-boundary context",
                 tool_names=frozenset({"read_file"}),
             )
+            original._persist_first_chunk_timeout(405.0)
             original._save_checkpoint()
             session_id = original._artifacts.session_id
             original._artifacts.mark_running()
@@ -106,7 +109,16 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(restored._checker.baseline, "ok\n")
             self.assertEqual(restored._measurement_repeat, 3)
             self.assertEqual(engine.config.observer_model, "observer-test")
+            self.assertEqual(engine.config.reasoning_effort, "max")
+            self.assertEqual(engine.config.observer_reasoning_effort, "high")
+            self.assertEqual(restored._config.reasoning_effort, "max")
             self.assertEqual(restored._observer.model, "observer-test")
+            self.assertEqual(restored._observer.reasoning_effort, "high")
+            self.assertEqual(restored._llm.first_chunk_timeout_s, 405.0)
+            timeout_state = restored._artifacts.read_json(
+                "llm-timeout-state.json"
+            )
+            self.assertEqual(timeout_state["next_first_chunk_timeout_s"], 405.0)
             restored_prompt = restored._trunk.messages[0].content or ""
             self.assertNotIn("checkpoint system", restored_prompt)
             self.assertIn('"cwd":"checkpoint-worktree"', restored_prompt)
@@ -649,13 +661,254 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(provider.await_args.kwargs["tools"], [])
             self.assertEqual(provider.await_args.kwargs["timeout"], 180.0)
+            self.assertTrue(provider.await_args.kwargs["stream"])
+            self.assertEqual(
+                provider.await_args.kwargs["stream_options"],
+                {"include_usage": True},
+            )
+
+    async def test_streaming_aggregates_text_tool_calls_and_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            async def response_stream():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(
+                        content="hel",
+                        tool_calls=[SimpleNamespace(
+                            index=0,
+                            id="call-",
+                            function=SimpleNamespace(
+                                name="read_", arguments='{"pa'
+                            ),
+                        )],
+                    ))],
+                    usage=None,
+                )
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(
+                        content="lo",
+                        tool_calls=[SimpleNamespace(
+                            index=0,
+                            id="1",
+                            function=SimpleNamespace(
+                                name="file", arguments='th":"x"}'
+                            ),
+                        )],
+                    ))],
+                    usage=None,
+                )
+                yield SimpleNamespace(
+                    choices=[],
+                    usage=SimpleNamespace(
+                        prompt_tokens=4,
+                        completion_tokens=3,
+                        total_tokens=7,
+                        prompt_tokens_details=SimpleNamespace(cached_tokens=2),
+                    ),
+                )
+
+            provider = AsyncMock(return_value=response_stream())
+            client = CachedLLMClient(Path(directory))
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(
+                    model="test", messages=[{"role": "user", "content": "x"}]
+                )
+
+            self.assertEqual(result.content, "hello")
+            self.assertEqual(result.tool_calls, [{
+                "id": "call-1",
+                "name": "read_file",
+                "arguments": '{"path":"x"}',
+            }])
+            self.assertEqual(result.usage["total_tokens"], 7)
+            self.assertEqual(result.usage["cached_prompt_tokens"], 2)
+
+    async def test_active_stream_can_outlive_idle_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            async def response_stream():
+                for content in ("still", " ", "working"):
+                    await asyncio.sleep(0.02)
+                    yield SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(
+                            content=content, tool_calls=None
+                        ))],
+                        usage=None,
+                    )
+
+            provider = AsyncMock(return_value=response_stream())
+            client = CachedLLMClient(
+                Path(directory), request_timeout_s=0.1, total_timeout_s=0.5
+            )
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(
+                    model="test", messages=[{"role": "user", "content": "x"}]
+                )
+
+            self.assertEqual(result.content, "still working")
+
+    async def test_first_chunk_timeout_grows_for_the_next_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            provider_timeouts = []
+            persisted_timeouts = []
+
+            async def provider(**kwargs):
+                provider_timeouts.append(kwargs["timeout"])
+                if kwargs["timeout"] == 0.01:
+                    await asyncio.sleep(10)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(
+                        content="ready", tool_calls=None
+                    ))],
+                    usage=None,
+                )
+
+            with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
+                "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
+            }):
+                client = CachedLLMClient(
+                    Path(directory),
+                    request_timeout_s=0.01,
+                    total_timeout_s=0.2,
+                    first_chunk_timeout_callback=persisted_timeouts.append,
+                )
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(
+                    model="test", messages=[{"role": "user", "content": "x"}]
+                )
+
+            self.assertEqual(result.content, "ready")
+            self.assertEqual(provider_timeouts, [0.01, 0.015])
+            self.assertEqual(persisted_timeouts, [0.015])
+            self.assertEqual(client.first_chunk_timeout_s, 0.015)
+
+    async def test_idle_partial_stream_is_discarded_before_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            calls = 0
+
+            async def provider(**_kwargs):
+                nonlocal calls
+                calls += 1
+
+                async def response_stream():
+                    if calls == 1:
+                        yield SimpleNamespace(
+                            choices=[SimpleNamespace(delta=SimpleNamespace(
+                                content="discarded", tool_calls=None
+                            ))],
+                            usage=None,
+                        )
+                        await asyncio.sleep(10)
+                    else:
+                        yield SimpleNamespace(
+                            choices=[SimpleNamespace(delta=SimpleNamespace(
+                                content="complete", tool_calls=None
+                            ))],
+                            usage=None,
+                        )
+
+                return response_stream()
+
+            reconnects = []
+            adaptive_timeouts = []
+            with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
+                "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
+            }):
+                client = CachedLLMClient(
+                    Path(directory),
+                    request_timeout_s=0.01,
+                    total_timeout_s=0.2,
+                    reconnect_callback=reconnects.append,
+                    first_chunk_timeout_callback=adaptive_timeouts.append,
+                )
+            request = {
+                "model": "test", "messages": [{"role": "user", "content": "x"}]
+            }
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(**request)
+                cached = await client.complete(**request)
+
+            self.assertEqual(result.content, "complete")
+            self.assertEqual(cached.content, "complete")
+            self.assertTrue(cached.cache_hit)
+            self.assertEqual(calls, 2)
+            self.assertEqual(len(reconnects), 1)
+            self.assertEqual(adaptive_timeouts, [])
+            self.assertEqual(client.first_chunk_timeout_s, 0.01)
+
+    async def test_total_stream_timeout_remains_finite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            async def provider(**_kwargs):
+                async def response_stream():
+                    while True:
+                        await asyncio.sleep(0)
+                        yield SimpleNamespace(
+                            choices=[SimpleNamespace(delta=SimpleNamespace(
+                                content="x", tool_calls=None
+                            ))],
+                            usage=None,
+                        )
+
+                return response_stream()
+
+            with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_ATTEMPTS": "2",
+                "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
+                "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
+            }):
+                client = CachedLLMClient(
+                    Path(directory),
+                    request_timeout_s=0.5,
+                    total_timeout_s=0.03,
+                )
+            with patch("eleos.llm.client._provider_completion", provider):
+                with self.assertRaises(ProviderUnavailableError) as raised:
+                    await client.complete(
+                        model="test",
+                        messages=[{"role": "user", "content": "x"}],
+                    )
+
+            self.assertEqual(raised.exception.attempts, 2)
+            self.assertIn("total timeout", str(raised.exception.provider_error))
+
+    async def test_reasoning_effort_is_forwarded_and_separates_cache_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="done", tool_calls=None)
+                )],
+                usage=None,
+            )
+            provider = AsyncMock(return_value=response)
+            client = CachedLLMClient(Path(directory))
+            request = {
+                "model": "openai/gpt-5.6-sol",
+                "messages": [{"role": "user", "content": "reason"}],
+            }
+            with patch("eleos.llm.client._provider_completion", provider):
+                first = await client.complete(**request, reasoning_effort="max")
+                repeated = await client.complete(**request, reasoning_effort="max")
+                changed = await client.complete(**request, reasoning_effort="high")
+
+            self.assertFalse(first.cache_hit)
+            self.assertTrue(repeated.cache_hit)
+            self.assertFalse(changed.cache_hit)
+            self.assertEqual(provider.await_count, 2)
+            self.assertEqual(
+                [call.kwargs["reasoning_effort"] for call in provider.await_args_list],
+                ["max", "high"],
+            )
 
     async def test_each_provider_timeout_participates_in_retry_burst(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            async def never_finishes(**_kwargs):
+            provider_timeouts = []
+
+            async def never_finishes(**kwargs):
+                provider_timeouts.append(kwargs["timeout"])
                 await asyncio.sleep(10)
 
             reconnects = []
+            persisted_timeouts = []
             with patch.dict(os.environ, {
                 "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
                 "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
@@ -664,6 +917,7 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                     Path(directory),
                     request_timeout_s=0.01,
                     reconnect_callback=reconnects.append,
+                    first_chunk_timeout_callback=persisted_timeouts.append,
                 )
             with patch("eleos.llm.client._provider_completion", never_finishes):
                 with self.assertRaises(ProviderUnavailableError):
@@ -671,6 +925,8 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                         model="test", messages=[{"role": "user", "content": "x"}]
                     ), timeout=1)
             self.assertEqual(len(reconnects), 2)
+            self.assertEqual(provider_timeouts, [0.01, 0.015, 0.0225])
+            self.assertEqual(persisted_timeouts, [0.015, 0.0225, 0.03375])
 
     async def test_transient_disconnect_retries_the_exact_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -817,9 +1073,9 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider.await_count, 1)
             self.assertEqual(first.usage["cached_prompt_tokens"], 1)
             self.assertEqual(second.usage, first.usage)
-            self.assertFalse(provider.await_args.kwargs["stream"])
+            self.assertTrue(provider.await_args.kwargs["stream"])
             self.assertEqual(
-                provider.await_args.kwargs["extra_body"], {"stream": False}
+                provider.await_args.kwargs["extra_body"], {"stream": True}
             )
 
     async def test_request_behavior_and_provider_route_are_part_of_cache_key(self) -> None:

@@ -21,6 +21,7 @@ _ARTIFACT_NAMES = {
     "report.md",
     "transcript.jsonl",
     "conversation.md",
+    "llm-timeout-state.json",
 }
 _SENSITIVE_ENV_MARKERS = (
     "API_KEY",
@@ -259,6 +260,11 @@ class SessionArtifacts:
         if checkpoint.get("session_id") != self.session_id:
             raise ValueError("Session checkpoint is missing or belongs to another session")
         return checkpoint
+
+    def read_json(self, name: str) -> dict[str, Any]:
+        """Read one supported JSON artifact from this session archive."""
+        self._validate_name(name)
+        return self._read_json(self.session_dir / name)
 
     def append_jsonl(self, name: str, payload: dict[str, Any]) -> None:
         """Append one JSON line to the authoritative and latest streams."""

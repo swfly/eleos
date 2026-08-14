@@ -32,11 +32,13 @@ class Observer:
         *,
         project_dir: Path,
         model: str,
+        reasoning_effort: str | None = None,
         events: EventBus,
         transcript: TranscriptRecorder,
         cache_enabled: bool = True,
     ) -> None:
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self._events = events
         self._transcript = transcript
         self._transcript_path = transcript.path
@@ -124,6 +126,7 @@ class Observer:
             "actor": "observer",
             "request_kind": request_kind,
             "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
             "messages": [
                 {"role": "system", "content": _OBSERVER_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
@@ -139,6 +142,7 @@ class Observer:
                 ],
                 tools=[],
                 temperature=0.0,
+                reasoning_effort=self.reasoning_effort,
             )
             text = (result.content or "").strip()
             if not text:

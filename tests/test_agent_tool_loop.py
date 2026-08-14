@@ -616,6 +616,51 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('"unified_diff":', provenance)
             self.assertIn("candidate", provenance)
 
+    async def test_user_finish_cancels_and_rolls_back_active_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "main.py"
+            source.write_text("original\n", encoding="utf-8")
+            manager = SourceManager(root)
+            started = asyncio.Event()
+
+            agent = object.__new__(Agent)
+            agent._source_manager = manager
+            agent._artifacts = SessionArtifacts(root, {"objective": "test finish"})
+            agent._active_direction = None
+            agent._direction_rejection_reason = ""
+            agent._direction_reject_event = asyncio.Event()
+            agent._log = _noop
+            agent._log_transcript = lambda *_args, **_kwargs: None
+
+            async def active_branch(_direction, _sequence):
+                self.assertEqual(
+                    manager.apply_edit("main.py", "original", "candidate"), "OK"
+                )
+                started.set()
+                await Agent._await_rejectable(agent, asyncio.sleep(10))
+                raise AssertionError("finished branch continued")
+
+            agent._run_active_branch = active_branch
+            task = asyncio.create_task(
+                Agent._run_branch(agent, "unfinished rewrite", 1)
+            )
+            await started.wait()
+
+            active = Agent.request_finish(agent, "enough evidence")
+            result = await asyncio.wait_for(task, timeout=1)
+
+            self.assertEqual(active, "unfinished rewrite")
+            self.assertFalse(result.success)
+            self.assertEqual(result.outcome, "stopped_by_user")
+            self.assertIn("enough evidence", result.description)
+            self.assertEqual(source.read_text(encoding="utf-8"), "original\n")
+            self.assertFalse(manager.branch_active)
+            provenance = (
+                agent._artifacts.session_dir / "branch-provenance.jsonl"
+            ).read_text(encoding="utf-8")
+            self.assertIn('"outcome": "stopped_by_user"', provenance)
+
     async def test_provider_wait_emits_progress_heartbeats(self) -> None:
         class SlowLLM:
             async def complete(self, **_kwargs):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -68,6 +69,9 @@ from eleos.projects import (
     SessionGoal,
 )
 from eleos.shell.runner import RunResult
+
+
+_LLM_TIMEOUT_STATE_ARTIFACT = "llm-timeout-state.json"
 from eleos.verifier.checker import Checker
 
 
@@ -104,11 +108,16 @@ class _DirectionRejected(Exception):
     """Internal control-flow signal for a user-rejected active branch."""
 
 
+class _SessionFinishRequested(Exception):
+    """Internal control-flow signal for a user-requested graceful finish."""
+
+
 @dataclass
 class AgentConfig:
     """Configuration for the optimization agent."""
 
     model: str = "gpt-4o-mini"
+    reasoning_effort: str | None = None
     temperature: float = 0.3
     benchmark_runs: int = 0
     minimum_improvement: float = 0.01
@@ -171,6 +180,7 @@ class Agent:
         workload: str | None = None,
         objective: str = "2x speedup",
         model: str = "gpt-4o-mini",
+        reasoning_effort: str | None = None,
         project_dir: Path | None = None,
         events: EventBus | None = None,
         cache_enabled: bool = True,
@@ -189,10 +199,12 @@ class Agent:
         resume_checkpoint: dict | None = None,
         user_input: UserInputMailbox | None = None,
         observer_model: str | None = None,
+        observer_reasoning_effort: str | None = None,
     ) -> None:
         self._project_dir = (project_dir or Path.cwd()).resolve()
         self._config = AgentConfig(
             model=model,
+            reasoning_effort=reasoning_effort,
             benchmark_runs=benchmark_runs,
             minimum_improvement=minimum_improvement,
             trial_timeout_s=trial_timeout_s,
@@ -275,7 +287,13 @@ class Agent:
             "workload": self._workload,
             "objective": self._objective,
             "model": self._config.model,
+            "reasoning_effort": self._config.reasoning_effort,
             "observer_model": observer_model or self._config.model,
+            "observer_reasoning_effort": (
+                observer_reasoning_effort
+                if observer_reasoning_effort is not None
+                else self._config.reasoning_effort
+            ),
             "project_type": self._discovery.plan.metadata.get(
                 "project_type", "unspecified"
             ),
@@ -290,10 +308,13 @@ class Agent:
             self._source_manager.recover_interrupted_transaction()
             if self._artifacts.is_resumed else []
         )
+        restored_first_chunk_timeout_s = self._restored_first_chunk_timeout()
         self._llm = CachedLLMClient(
             self._project_dir,
             enabled=cache_enabled,
             reconnect_callback=self._provider_reconnect,
+            first_chunk_timeout_s=restored_first_chunk_timeout_s,
+            first_chunk_timeout_callback=self._persist_first_chunk_timeout,
         )
 
         # Tool executor
@@ -315,6 +336,8 @@ class Agent:
         self._direction_reject_event = asyncio.Event()
         self._active_direction: str | None = None
         self._direction_rejection_reason = ""
+        self._session_finish_event = asyncio.Event()
+        self._session_finish_reason = ""
         self._provider_resume_event = asyncio.Event()
         self._provider_waiting = False
 
@@ -324,6 +347,11 @@ class Agent:
         self._observer = Observer(
             project_dir=self._project_dir,
             model=observer_model or self._config.model,
+            reasoning_effort=(
+                observer_reasoning_effort
+                if observer_reasoning_effort is not None
+                else self._config.reasoning_effort
+            ),
             events=self._events,
             transcript=self._transcript,
             cache_enabled=cache_enabled,
@@ -357,19 +385,50 @@ class Agent:
                 "attempt": notice.attempt,
                 "delay_s": notice.delay_s,
                 "error": detail,
+                "next_first_chunk_timeout_s": notice.first_chunk_timeout_s,
             })
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        deadline = (
+            f" Next first response deadline: {notice.first_chunk_timeout_s:g}s."
+            if notice.first_chunk_timeout_s is not None else ""
+        )
         loop.create_task(self._events.emit(
             EventKind.LOG,
             LogMessage(
                 f"Provider disconnected; reconnecting in {notice.delay_s:.1f}s "
-                f"({detail}).",
+                f"({detail}).{deadline}",
                 role="error",
             ),
         ))
+
+    def _restored_first_chunk_timeout(self) -> float | None:
+        state = self._artifacts.read_json(_LLM_TIMEOUT_STATE_ARTIFACT)
+        if (
+            state.get("schema") != 1
+            or state.get("session_id") != self._artifacts.session_id
+        ):
+            return None
+        value = state.get("next_first_chunk_timeout_s")
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(float(value))
+            or value <= 0
+        ):
+            return None
+        return float(value)
+
+    def _persist_first_chunk_timeout(self, timeout_s: float) -> None:
+        self._artifacts.write_json(_LLM_TIMEOUT_STATE_ARTIFACT, {
+            "schema": 1,
+            "session_id": self._artifacts.session_id,
+            "base_idle_timeout_s": self._llm.request_timeout_s,
+            "next_first_chunk_timeout_s": timeout_s,
+            "multiplier": 1.5,
+        })
 
     def _agent_system_prompt(self) -> str:
         """Build persistent Agent policy from the accepted typed contract."""
@@ -394,7 +453,9 @@ class Agent:
             "phase": "ready_for_strategy",
             "config": {
                 "model": self._config.model,
+                "reasoning_effort": self._config.reasoning_effort,
                 "observer_model": self._observer.model,
+                "observer_reasoning_effort": self._observer.reasoning_effort,
                 "cache_enabled": self._runtime.cache.enabled,
                 "benchmark_runs": self._config.benchmark_runs,
                 "minimum_improvement": self._config.minimum_improvement,
@@ -558,6 +619,10 @@ class Agent:
             self._active_direction = None
         if not hasattr(self, "_direction_rejection_reason"):
             self._direction_rejection_reason = ""
+        if not hasattr(self, "_session_finish_event"):
+            self._session_finish_event = asyncio.Event()
+        if not hasattr(self, "_session_finish_reason"):
+            self._session_finish_reason = ""
         if not hasattr(self, "_provider_resume_event"):
             self._provider_resume_event = asyncio.Event()
         if not hasattr(self, "_provider_waiting"):
@@ -580,6 +645,21 @@ class Agent:
         self._direction_reject_event.set()
         return self._active_direction
 
+    def request_finish(self, reason: str = "") -> str | None:
+        """Stop new work and finish from the last accepted source baseline."""
+        self._ensure_control_state()
+        if not self._session_finish_event.is_set():
+            self._session_finish_reason = reason.strip()
+            self._session_finish_event.set()
+            if hasattr(self, "_transcript"):
+                self._log_transcript("user_intervention", {
+                    "actor": "user",
+                    "action": "finish_session",
+                    "reason": self._session_finish_reason,
+                    "direction": self._active_direction,
+                })
+        return self._active_direction
+
     def resume_provider(self) -> bool:
         """Continue a request paused after its automatic reconnect burst."""
         self._ensure_control_state()
@@ -598,6 +678,8 @@ class Agent:
             await self._observer.explain(node, summary)
         except asyncio.CancelledError:
             raise
+        except _SessionFinishRequested:
+            raise
         except Exception as error:
             await self._log(
                 f"Observer unavailable: {type(error).__name__}: "
@@ -609,13 +691,17 @@ class Agent:
         """Generate isolated, bounded memory for one completed direction."""
         summary: str | None = None
         try:
-            summary = await self._observer.summarize_direction(
-                direction=result.direction,
-                outcome=result.outcome,
-                description=result.description,
-                time_s=result.time_s,
+            summary = await self._await_rejectable(
+                self._observer.summarize_direction(
+                    direction=result.direction,
+                    outcome=result.outcome,
+                    description=result.description,
+                    time_s=result.time_s,
+                )
             )
         except asyncio.CancelledError:
+            raise
+        except _SessionFinishRequested:
             raise
         except Exception as error:
             await self._log(
@@ -647,21 +733,25 @@ class Agent:
         resume_wait = asyncio.create_task(self._provider_resume_event.wait())
         context_wait = asyncio.create_task(self._user_input.wait())
         reject_wait = asyncio.create_task(self._direction_reject_event.wait())
+        finish_wait = asyncio.create_task(self._session_finish_event.wait())
         try:
             done, _pending = await asyncio.wait(
-                {resume_wait, context_wait, reject_wait},
+                {resume_wait, context_wait, reject_wait, finish_wait},
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if finish_wait in done:
+                self._raise_if_session_finish_requested()
             if reject_wait in done and self._direction_reject_event.is_set():
                 self._raise_if_direction_rejected()
         finally:
             self._provider_waiting = False
             self._provider_resume_event.clear()
-            for waiter in (resume_wait, context_wait, reject_wait):
+            for waiter in (resume_wait, context_wait, reject_wait, finish_wait):
                 if not waiter.done():
                     waiter.cancel()
             await asyncio.gather(
-                resume_wait, context_wait, reject_wait, return_exceptions=True
+                resume_wait, context_wait, reject_wait, finish_wait,
+                return_exceptions=True,
             )
         self._log_transcript("provider_resumed", {
             "actor": "user",
@@ -700,26 +790,36 @@ class Agent:
         if self._active_direction is not None and self._direction_reject_event.is_set():
             raise _DirectionRejected(self._direction_rejection_reason)
 
+    def _raise_if_session_finish_requested(self) -> None:
+        self._ensure_control_state()
+        if self._session_finish_event.is_set():
+            raise _SessionFinishRequested(self._session_finish_reason)
+
     async def _await_rejectable(self, awaitable):
         """Cancel a branch operation promptly when the user rejects its direction."""
         self._ensure_control_state()
         task = asyncio.create_task(awaitable)
-        if self._active_direction is None:
-            return await task
         reject_wait = asyncio.create_task(self._direction_reject_event.wait())
+        finish_wait = asyncio.create_task(self._session_finish_event.wait())
         try:
             done, _pending = await asyncio.wait(
-                {task, reject_wait}, return_when=asyncio.FIRST_COMPLETED
+                {task, reject_wait, finish_wait},
+                return_when=asyncio.FIRST_COMPLETED,
             )
+            if finish_wait in done:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._raise_if_session_finish_requested()
             if reject_wait in done and self._direction_reject_event.is_set():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 self._raise_if_direction_rejected()
             return await task
         finally:
-            if not reject_wait.done():
-                reject_wait.cancel()
-            await asyncio.gather(reject_wait, return_exceptions=True)
+            for waiter in (reject_wait, finish_wait):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(reject_wait, finish_wait, return_exceptions=True)
 
     def _log_transcript(self, event_type: str, data: dict) -> None:
         """Append a structured event to the LLM transcript log (.eleos/transcript.jsonl)."""
@@ -1237,15 +1337,18 @@ class Agent:
         self._ensure_control_state()
         task = asyncio.create_task(self._llm.complete(**kwargs))
         reject_wait = asyncio.create_task(self._direction_reject_event.wait())
+        finish_wait = asyncio.create_task(self._session_finish_event.wait())
         elapsed_s = 0
         try:
             while True:
                 interval_s = self._LLM_PROGRESS_INTERVAL_S
                 done, _pending = await asyncio.wait(
-                    {task, reject_wait},
+                    {task, reject_wait, finish_wait},
                     timeout=interval_s,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                if finish_wait in done:
+                    self._raise_if_session_finish_requested()
                 if reject_wait in done and self._direction_reject_event.is_set():
                     self._raise_if_direction_rejected()
                 if task in done:
@@ -1259,11 +1362,11 @@ class Agent:
         finally:
             if not task.done():
                 task.cancel()
-            for waiter in (reject_wait,):
+            for waiter in (reject_wait, finish_wait):
                 if not waiter.done():
                     waiter.cancel()
             await asyncio.gather(
-                task, reject_wait, return_exceptions=True
+                task, reject_wait, finish_wait, return_exceptions=True
             )
 
     async def _tool_loop(
@@ -1295,6 +1398,7 @@ class Agent:
 
             while True:
                 await self._drain_user_context(conversation, state_name)
+                self._raise_if_session_finish_requested()
                 self._raise_if_direction_rejected()
                 self._llm_request_sequence += 1
                 request_id = f"{state_name}-{self._llm_request_sequence}"
@@ -1326,11 +1430,16 @@ class Agent:
                     })
 
                 # Log request to transcript
+                reasoning_effort = getattr(
+                    self._config, "reasoning_effort", None
+                )
                 self._log_transcript("llm_request", {
                     "actor": "llm",
                     "request_id": request_id,
                     "state": state_name,
                     "request_sequence": request_sequence,
+                    "model": self._config.model,
+                    "reasoning_effort": reasoning_effort,
                     "messages": api_messages,
                     "prompt_chars": context_stats.get("final_chars", 0),
                 })
@@ -1344,6 +1453,7 @@ class Agent:
                         tools=tools,
                         temperature=self._config.temperature,
                         drop_params=True,
+                        reasoning_effort=reasoning_effort,
                     )
                 except Exception as error:
                     self._log_transcript("llm_request_end", {
@@ -1959,6 +2069,22 @@ class Agent:
                 branch_result = await self._run_active_branch(
                     direction, hypothesis_sequence
                 )
+            except _SessionFinishRequested:
+                reason = self._session_finish_reason
+                description = "session finish requested by user"
+                if reason:
+                    description += f": {reason}"
+                await self._log(
+                    "  Finish requested; current direction rolled back."
+                    + (f" Reason: {reason}" if reason else ""),
+                    role="agent",
+                )
+                branch_result = BranchResult(
+                    direction=direction,
+                    success=False,
+                    description=description,
+                    outcome="stopped_by_user",
+                )
             except _DirectionRejected:
                 reason = self._direction_rejection_reason
                 description = "direction rejected by user"
@@ -2012,11 +2138,13 @@ class Agent:
             description = branch_result.description if branch_result is not None else (
                 "The branch ended before producing a BranchResult."
             )
-            await self._observe_lifecycle(
-                "branch_leave",
-                f"Hypothesis {hypothesis_sequence} left its transaction with outcome "
-                f"{outcome}. {description}",
-            )
+            finish_event = getattr(self, "_session_finish_event", None)
+            if finish_event is None or not finish_event.is_set():
+                await self._observe_lifecycle(
+                    "branch_leave",
+                    f"Hypothesis {hypothesis_sequence} left its transaction with outcome "
+                    f"{outcome}. {description}",
+                )
 
     async def _run_active_branch(
         self, direction: str, hypothesis_sequence: int
@@ -2692,6 +2820,7 @@ class Agent:
                 "best_time_s": self._state.best_time_s,
                 "objective_met": self._objective_met(),
                 "blocked_reason": self._blocked_reason,
+                "finish_reason": self._session_finish_reason or None,
             })
 
     def _write_conversation_export(self) -> None:
@@ -2703,6 +2832,7 @@ class Agent:
             "objective": self._objective,
             "constraints": list(self._constraints),
             "model": self._config.model,
+            "reasoning_effort": self._config.reasoning_effort,
         })
 
     async def _run_session(self) -> None:
@@ -2736,6 +2866,7 @@ class Agent:
 
     async def _run_strategy_cycle(self) -> None:
         """Continue from a verified baseline and transaction-free trunk state."""
+        self._ensure_control_state()
 
         if self._objective_met():
             await self._log(
@@ -2746,7 +2877,12 @@ class Agent:
             # Evidence drives this loop. It has no call, retry, hypothesis, or phase
             # count that can terminate work while material progress remains possible.
             while not self._objective_met():
-                direction = await self._strategize()
+                if self._session_finish_event.is_set():
+                    break
+                try:
+                    direction = await self._strategize()
+                except _SessionFinishRequested:
+                    break
                 if direction is None:
                     break
 
@@ -2781,12 +2917,30 @@ class Agent:
 
                 self._pending_hypothesis_checkpoint = None
                 result.hypothesis_id = hypothesis_id
-                result.summary = await self._summarize_direction_outcome(result)
+                if self._session_finish_event.is_set():
+                    result.summary = compact_attempt_summary(
+                        result.direction, result.description
+                    )
+                else:
+                    try:
+                        result.summary = await self._summarize_direction_outcome(result)
+                    except _SessionFinishRequested:
+                        result.summary = compact_attempt_summary(
+                            result.direction, result.description
+                        )
                 self._finish_hypothesis(hypothesis_id, result)
                 self._record_hypothesis_outcome(result)
 
+                if self._session_finish_event.is_set():
+                    self._save_checkpoint()
+                    break
+
                 if result.success:
-                    should_continue = await self._consolidate(result)
+                    try:
+                        should_continue = await self._consolidate(result)
+                    except _SessionFinishRequested:
+                        self._save_checkpoint()
+                        break
                     self._save_checkpoint()
                     if not should_continue:
                         break
@@ -2800,6 +2954,17 @@ class Agent:
             else AgentState.DONE
         )
         await self._update_state()
+
+        if self._session_finish_event.is_set():
+            suffix = (
+                f" Reason: {self._session_finish_reason}"
+                if self._session_finish_reason else ""
+            )
+            await self._log(
+                "Finishing at user request from the last accepted source baseline."
+                + suffix,
+                role="agent",
+            )
 
         final_x = (
             self._state.baseline_time_s / self._state.best_time_s
@@ -2874,6 +3039,13 @@ class Agent:
             f"{'reproduced failure' if self._is_repair() else f'{self._state.baseline_time_s:.4f}s'}",
             f"- **Result**: "
             f"{'reproducer and validation pass' if self._repair_completed else f'{self._state.best_time_s:.4f}s'}",
+            *(
+                [
+                    "- **Stopped by user**: "
+                    + (self._session_finish_reason or "finish requested")
+                ]
+                if self._session_finish_event.is_set() else []
+            ),
             f"- **Objective**: {self._objective} {'✓ MET' if met else '✗ NOT MET'}",
             *(
                 [f"- **Blocked**: {self._blocked_reason}"]

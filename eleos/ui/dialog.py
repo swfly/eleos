@@ -9,11 +9,53 @@ from pathlib import Path
 
 from textual import events
 from textual.app import ComposeResult
+from textual.geometry import Size
 from textual.widgets import Input, RichLog, Static
 from textual.widget import Widget
 from textual.message import Message
 
 from rich.text import Text
+
+
+_VISIBLE_LOG_RETAIN_LINES = 2_000
+_VISIBLE_LOG_TRIM_AT = 2_500
+
+
+class _BoundedRichLog(RichLog):
+    """Keep a responsive recent window while the complete log remains on disk."""
+
+    def write(self, content, *args, **kwargs):
+        previous_scroll_y = self.scroll_y
+        result = super().write(content, *args, **kwargs)
+        if len(self.lines) <= _VISIBLE_LOG_TRIM_AT:
+            return result
+
+        removed = len(self.lines) - _VISIBLE_LOG_RETAIN_LINES
+        self.lines = self.lines[-_VISIBLE_LOG_RETAIN_LINES:]
+        self._start_line += removed
+        self._line_cache.clear()
+        self.virtual_size = Size(self._widest_line_width, len(self.lines))
+        self.refresh()
+
+        if kwargs.get("scroll_end") is True:
+            self.scroll_end(animate=False, immediate=True, x_axis=False)
+        else:
+            self.scroll_to(
+                y=max(0, previous_scroll_y - removed),
+                animate=False,
+                immediate=True,
+            )
+        return result
+
+
+def _targets_log(event: events.MouseEvent, log: RichLog) -> bool:
+    """Return whether a bubbled mouse event originated in the native log controls."""
+    target = event.widget
+    while target is not None:
+        if target is log:
+            return True
+        target = target.parent
+    return False
 
 
 class DialogSubmit(Message):
@@ -58,6 +100,7 @@ class DialogZone(Widget):
         border-bottom: solid $surface;
         overflow-x: hidden;
         overflow-y: scroll;
+        scrollbar-size-vertical: 3;
     }
 
     DialogZone > Input {
@@ -66,15 +109,15 @@ class DialogZone(Widget):
     }
     """
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, log_dir: Path | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self._log_file = Path(".eleos") / "session.log"
+        self._log_file = (log_dir or Path(".eleos")) / "session.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
         self._log_file.write_text("", encoding="utf-8")
 
     def compose(self) -> ComposeResult:
         yield Static("Agent", id="dialog-header")
-        yield RichLog(
+        yield _BoundedRichLog(
             highlight=True,
             markup=True,
             wrap=True,
@@ -83,7 +126,7 @@ class DialogZone(Widget):
             id="dialog-log",
         )
         yield Input(
-            placeholder="Add context, /ask a log question, or /reject [reason]",
+            placeholder="Add context, /ask, /reject [reason], or /finish [reason]",
             id="dialog-input",
         )
 
@@ -97,11 +140,15 @@ class DialogZone(Widget):
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         """Scroll the log even when the pointer is over the input or pane chrome."""
+        if _targets_log(event, self.query_one("#dialog-log", RichLog)):
+            return
         self.scroll_log_up()
         event.stop()
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         """Scroll the log even when the pointer is over the input or pane chrome."""
+        if _targets_log(event, self.query_one("#dialog-log", RichLog)):
+            return
         self.scroll_log_down()
         event.stop()
 
@@ -164,6 +211,7 @@ class ObserverZone(Widget):
         border-bottom: solid $surface;
         overflow-x: hidden;
         overflow-y: scroll;
+        scrollbar-size-vertical: 3;
     }
 
     ObserverZone > Input {
@@ -172,15 +220,15 @@ class ObserverZone(Widget):
     }
     """
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, log_dir: Path | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self._log_file = Path(".eleos") / "observer.log"
+        self._log_file = (log_dir or Path(".eleos")) / "observer.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
         self._log_file.write_text("", encoding="utf-8")
 
     def compose(self) -> ComposeResult:
         yield Static("Observer", id="observer-header")
-        yield RichLog(
+        yield _BoundedRichLog(
             highlight=True,
             markup=True,
             wrap=True,
@@ -203,10 +251,14 @@ class ObserverZone(Widget):
         self.post_message(ObserverSubmit(value))
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        if _targets_log(event, self.query_one("#observer-log", RichLog)):
+            return
         self.scroll_log_up()
         event.stop()
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        if _targets_log(event, self.query_one("#observer-log", RichLog)):
+            return
         self.scroll_log_down()
         event.stop()
 

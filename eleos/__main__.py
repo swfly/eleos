@@ -14,6 +14,13 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 _MAX_CONTEXT_BYTES = 512 * 1024
 
 
+def _nonempty_argument(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise argparse.ArgumentTypeError("value cannot be empty")
+    return normalized
+
+
 def _read_context_files(paths: list[str]) -> tuple[str, ...]:
     """Read bounded UTF-8 workflow documents supplied explicitly by the user."""
     documents: list[str] = []
@@ -62,6 +69,23 @@ def main() -> None:
         "--observer-model",
         default=None,
         help="LLM model for read-only session explanations (default: --model)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=_nonempty_argument,
+        default=None,
+        metavar="EFFORT",
+        help=(
+            "Reasoning effort passed to the Worker model provider "
+            "(for example: low, high, xhigh, or max)"
+        ),
+    )
+    parser.add_argument(
+        "--observer-reasoning-effort",
+        type=_nonempty_argument,
+        default=None,
+        metavar="EFFORT",
+        help="Observer reasoning effort (default: --reasoning-effort)",
     )
     parser.add_argument(
         "--headless",
@@ -360,6 +384,12 @@ def main() -> None:
                 objective=args.objective,
                 model=args.model,
                 observer_model=args.observer_model or args.model,
+                reasoning_effort=args.reasoning_effort,
+                observer_reasoning_effort=(
+                    args.observer_reasoning_effort
+                    if args.observer_reasoning_effort is not None
+                    else args.reasoning_effort
+                ),
                 cache_enabled=not args.no_cache,
                 plan_overrides=plan_overrides,
                 benchmark_runs=args.benchmark_runs,
@@ -378,6 +408,12 @@ def main() -> None:
             project_dir=project_dir,
             model=args.model,
             observer_model=args.observer_model or args.model,
+            reasoning_effort=args.reasoning_effort,
+            observer_reasoning_effort=(
+                args.observer_reasoning_effort
+                if args.observer_reasoning_effort is not None
+                else args.reasoning_effort
+            ),
             cache_enabled=not args.no_cache,
             plan_overrides=plan_overrides,
             benchmark_runs=args.benchmark_runs,
@@ -397,6 +433,8 @@ async def _run_headless(
     objective: str,
     model: str,
     observer_model: str | None = None,
+    reasoning_effort: str | None = None,
+    observer_reasoning_effort: str | None = None,
     cache_enabled: bool = True,
     plan_overrides=None,
     benchmark_runs: int = 0,
@@ -484,15 +522,21 @@ async def _run_headless(
                 flush=True,
             )
         elif progress.kind == "provider_paused":
+            attempt_word = "attempt" if progress.result_chars == 1 else "attempts"
+            detail = (
+                f":\n{progress.result_preview}"
+                if progress.result_preview else ""
+            )
             print(
-                f"   init: provider unavailable after {progress.result_chars} "
-                "attempts",
+                f"   init: provider request paused after {progress.result_chars} "
+                f"{attempt_word}{detail}",
                 flush=True,
             )
 
     setup = SetupAssistant(
         project_dir,
         model=model,
+        reasoning_effort=reasoning_effort,
         cache_enabled=cache_enabled,
         plan_overrides=resolved_overrides,
         optimization_mode=optimization_mode,
@@ -562,6 +606,12 @@ async def _run_headless(
     config = replace(
         preflight.config,
         observer_model=observer_model or model,
+        reasoning_effort=reasoning_effort,
+        observer_reasoning_effort=(
+            observer_reasoning_effort
+            if observer_reasoning_effort is not None
+            else reasoning_effort
+        ),
         cache_enabled=cache_enabled,
         plan_overrides=resolved_overrides,
         benchmark_runs=benchmark_runs,

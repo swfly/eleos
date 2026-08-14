@@ -180,7 +180,10 @@ environment variables are inherited by commands launched from that terminal.
 
 The chosen model must reliably support tool calling and enough context for repository
 work. The Observer uses the same model and credentials unless `--observer-model` selects
-another provider/model combination.
+another provider/model combination. Use `--reasoning-effort` to pass a provider-supported
+reasoning level to every Worker request, including init. The Observer inherits that level
+unless `--observer-reasoning-effort` overrides it. Unsupported values fail at the provider;
+Eleos does not infer capabilities from the model name.
 
 ## Quick start
 
@@ -189,6 +192,15 @@ omitting `--headless`:
 
 ```bash
 python -m eleos /path/to/project --model openai/<model>
+```
+
+For example, a provider that exposes GPT-5.6 Sol and supports `max` effort can be
+started with:
+
+```bash
+python -m eleos /path/to/project \
+  --model openai/gpt-5.6-sol \
+  --reasoning-effort max
 ```
 
 Describe the target, representative workload, objective, constraints, and correctness
@@ -482,7 +494,10 @@ affects runtime behavior. When the TUI starts without an explicit `--resume` and
 resumable archives, it opens a session picker showing title, status, last activity, and
 session ID. Choose an archive to continue, or choose **New Session** to enter init.
 
-Provider controls are `ELEOS_LLM_TIMEOUT_S` (per-call timeout, default 180 seconds),
+LLM responses are consumed as streams and committed to the cache and transcript only
+after a complete response. Provider controls are `ELEOS_LLM_TIMEOUT_S` (initial-response
+and between-chunk inactivity timeout, default 180 seconds),
+`ELEOS_LLM_TOTAL_TIMEOUT_S` (hard limit for one complete stream, default 1800 seconds),
 `ELEOS_LLM_RECONNECT_ATTEMPTS` (calls per automatic burst, default 3), and
 `ELEOS_LLM_RECONNECT_INITIAL_S` / `ELEOS_LLM_RECONNECT_MAX_S` (backoff bounds).
 
@@ -492,6 +507,9 @@ Provider controls are `ELEOS_LLM_TIMEOUT_S` (per-call timeout, default 180 secon
 --headless                    run without Textual
 --model MODEL                 Worker model routed through LiteLLM
 --observer-model MODEL        read-only Observer model (defaults to Worker model)
+--reasoning-effort EFFORT     Worker reasoning effort passed to the provider
+--observer-reasoning-effort EFFORT
+                              Observer effort (defaults to Worker effort)
 --list-sessions               list archived sessions and resumability
 --resume ID                   resume an archived session ID or latest
 --trial-timeout-s SECONDS     candidate command timeout cap (0 selects baseline policy)

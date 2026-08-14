@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -236,6 +237,65 @@ class SessionArtifactsTests(unittest.TestCase):
 
 
 class AgentReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_user_finish_writes_report_and_completes_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "main.py"
+            source.write_text("print('ok')\n", encoding="utf-8")
+            command = CommandSpec(
+                (sys.executable, "main.py"), label="run test target"
+            )
+            plan = ExecutionPlan(
+                target="main.py",
+                run=command,
+                measurement_plan=MeasurementPlan((command,)),
+                source_files=("main.py",),
+                build_inputs=("main.py",),
+                metadata={"project_type": "test fixture"},
+            )
+            agent = Agent(
+                target="main.py",
+                objective="100x speedup",
+                project_dir=root,
+                execution_plan=plan,
+            )
+            strategy_started = asyncio.Event()
+
+            async def observe() -> bool:
+                agent._state.baseline_time_s = 10.0
+                agent._state.best_time_s = 1.0
+                agent._baseline_samples = [10.0]
+                agent._best_samples = [1.0]
+                return True
+
+            async def strategize() -> str | None:
+                strategy_started.set()
+                await agent._await_rejectable(asyncio.sleep(10))
+                return None
+
+            agent._observe = observe
+            agent._strategize = strategize
+            task = asyncio.create_task(agent.run())
+            await strategy_started.wait()
+
+            agent.request_finish("target already exceeded")
+            await asyncio.wait_for(task, timeout=2)
+
+            report = (agent._artifacts.session_dir / "report.md").read_text(
+                encoding="utf-8"
+            )
+            manifest = json.loads(
+                (agent._artifacts.session_dir / "session.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertIn("Stopped by user", report)
+            self.assertIn("target already exceeded", report)
+            self.assertEqual(manifest["status"], "completed")
+            self.assertEqual(
+                manifest["summary"]["finish_reason"], "target already exceeded"
+            )
+
     async def test_two_early_stop_reports_keep_session_archives_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
