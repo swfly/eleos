@@ -17,6 +17,27 @@ harness enforces correctness.
 > to reject unverified changes, but operating it still grants an LLM substantial access
 > to the local development environment. Review the security model before running it.
 
+## Build the Baseline Kit automatically
+
+Complex optimization and repair work often starts without a trustworthy benchmark,
+reproducer, or correctness test. Use the bundled
+[`initialize-eleos`](skills/initialize-eleos/SKILL.md) Codex skill to inspect the target
+project and automatically construct the complete protected Baseline Kit before launching
+Eleos. The skill creates missing workload drivers, independent correctness oracles,
+deterministic fixtures, freshness evidence, negative controls, integrity checks, an
+executable manifest, and the concise initialization prompt that hands those verified
+facts to Eleos Init.
+
+```text
+Use $initialize-eleos to build and validate a complete Baseline Kit for this project and
+goal, then generate the Eleos initialization prompt.
+```
+
+The skill establishes what must run and how correctness is decided. It does not perform
+a preliminary benchmark or embed timing statistics: Eleos automatic preflight remains
+authoritative for the initial measurement and repeat count. See
+[Preparing a session with Codex](#preparing-a-session-with-codex) for the full workflow.
+
 ## Why Eleos is different
 
 Eleos does not select behavior through adapters keyed to a programming language, build
@@ -553,6 +574,27 @@ while later Agent phases receive compact contract rationale and evidence.
 If the objective concerns one stage inside a larger application, the contract may use a
 numeric metric probe over artifacts emitted by that exact workload. Eleos will not
 silently treat whole-application time as the stage metric.
+
+## Preparing a session with Codex
+
+The repository includes an optional
+[`initialize-eleos`](skills/initialize-eleos/SKILL.md) skill for turning a feature,
+performance target, or reproduced failure into a protected executable Baseline Kit and
+a pasteable Eleos initialization prompt. When a trustworthy test does not exist, the
+skill constructs a workload/reproducer, independent oracle, fixtures, negative control,
+and integrity manifest before declaring the handoff ready. It does not pre-benchmark or
+inject preliminary statistics into the prompt; Eleos preflight owns pilot measurement
+and repeat selection. After installing the skill in Codex, invoke it with a project root
+and one concrete goal, for example:
+
+```text
+Use $initialize-eleos to investigate this project and prepare an optimization baseline
+and Eleos initialization prompt for the requested workload.
+```
+
+The skill does not implement the production optimization or repair. It never submits a
+contract or declares a baseline accepted; Eleos Init and automatic preflight remain
+authoritative.
 
 ## Development
 

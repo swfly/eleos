@@ -1,0 +1,4 @@
+interface:
+  display_name: "Initialize Eleos"
+  short_description: "Build a trusted Eleos baseline test and launch prompt"
+  default_prompt: "Use $initialize-eleos to build and validate a trustworthy baseline test for this target, then derive the Eleos initialization prompt."
