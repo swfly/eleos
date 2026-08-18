@@ -136,6 +136,18 @@ def test_phase_handoff_evidence_survives_checkpoint_restore_and_fork() -> None:
     assert branch.retained_tool_evidence() == restored.retained_tool_evidence()
 
 
+def test_checkpoint_tool_evidence_accepts_exact_handoff_limit() -> None:
+    values = [
+        {"key": f"{index:064x}", "content": "x" * length}
+        for index, length in enumerate((7_000, 7_000, 7_000, 6_994), 1)
+    ]
+    conversation = Conversation()
+
+    conversation.restore_retained_tool_evidence(values)
+
+    assert conversation.retained_tool_evidence() == values
+
+
 def test_provider_request_compacts_old_tool_history_to_total_budget() -> None:
     conversation = Conversation()
     conversation.add_system("permanent contract")

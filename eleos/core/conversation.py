@@ -278,7 +278,7 @@ class Conversation:
                 or not isinstance(content, str)
             ):
                 raise ValueError("checkpoint tool evidence contains invalid fields")
-            total_chars += len(content) + 2
+            total_chars += len(content) + (2 if restored else 0)
             if total_chars > _MAX_HANDOFF_EVIDENCE_CHARS:
                 raise ValueError("checkpoint tool evidence exceeds the handoff limit")
             restored.append((key, content))
