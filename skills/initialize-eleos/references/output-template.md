@@ -22,6 +22,7 @@ Report only decisive observations:
 ```text
 Real feature path: verified | unverified - <evidence>
 Oracle independence: verified | unverified - <provenance>
+Threshold authority: verified | not-applicable | unverified - <source and exact scope>
 Current behavior: pass | intended-failure | invalid-baseline - <evidence>
 Functional probe: pass | fail - <intended stage and semantic result>
 Negative control: pass | fail - <wrong behavior rejected>
@@ -74,6 +75,9 @@ and translate them without inventing replacements.
 Do not turn the baseline author's implementation preference into an acceptance
 constraint. Label a current-implementation golden as regression evidence, and state any
 bit-exact requirement only when exactness is part of the verified claim.
+Include a numeric tolerance only with its normative source and applicable workload scope.
+Never cite an old Eleos session, generated manifest/prompt, or the observed current error
+as authority for a new threshold.
 
 Do not include a prebuilt `SessionContract`, credentials, or unverified commands stated
 as fact.

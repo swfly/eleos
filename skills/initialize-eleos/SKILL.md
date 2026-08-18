@@ -37,6 +37,12 @@ Read all references before acting:
   and state transitions.
 - Reuse an existing test only if it exercises the requested path, has an independent
   correctness oracle, is repeatable, and rejects relevant wrong behavior.
+- Treat prior `.eleos` sessions, transcripts, manifests, prompts, reports, and other
+  generated run artifacts as investigative leads only. They are not specifications and
+  cannot authorize a threshold or constraint for a new workload.
+- Reuse a historical threshold only when its normative source and scope apply to the
+  same metric, semantics, input regime, and workload. Never relabel an old session's
+  user constraint as repository policy or transplant it across workloads.
 - Treat coverage or a green test suite as insufficient evidence by itself.
 
 ### 3. Construct the Baseline Kit
@@ -72,6 +78,10 @@ durable baseline directory approved by the user; never scatter external files.
   independent oracle. Do not require bit-exact equality merely because current output
   is repeatable; use exactness only when the claim requires it, otherwise use a
   justified semantic comparison or tolerance.
+- Select every tolerance from a user requirement, applicable specification, trusted
+  reference, or independent error analysis before observing whether current code passes.
+  Never choose or round up a threshold to admit the measured current result. If no
+  defensible threshold exists, ask the user or return `needs-baseline-work`.
 - For repair, prove that current code fails the intended semantic assertion at the
   intended stage, not because setup, dependency resolution, timeout, or collection
   failed.

@@ -9,6 +9,19 @@ none exists, ask the user to resolve the semantic ambiguity.
 Do not use the current implementation's output as the sole expected result. A golden
 file produced only by the system under test preserves its bugs.
 
+## Establish authority and scope
+
+Treat prior `.eleos` sessions, transcripts, prompts, manifests, reports, benchmark
+records, and generated acceptance artifacts as leads to inspect, not normative sources.
+A constraint described as user-supplied in an old session remains scoped to that request
+unless the user explicitly makes it reusable. Do not rename historical session policy as
+repository or product policy.
+
+Before reusing any test threshold, verify that its source applies to the same quantity,
+comparison method, inputs, scale, resolution, sampling regime, state, and user-visible
+claim. Similar names or use of the same component are insufficient. Record the exact
+source and applicable scope.
+
 ## Choose an oracle
 
 Use the strongest practical independent oracle:
@@ -27,6 +40,12 @@ but it is not independent evidence of correctness. Pair it with an independent o
 and constrain only fields whose exact stability is part of the requested behavior.
 When harmless representation or ordering changes are valid, use a user-, specification-,
 or reference-justified semantic comparison or tolerance instead of bit-exact equality.
+
+Choose a numeric threshold before running the current implementation against the oracle.
+Derive it from an applicable requirement, trusted reference, or independent error bound;
+never select it by observing the current error and rounding upward until the baseline
+passes. If the authoritative threshold fails, the optimization baseline is not ready.
+Investigate the oracle or ask the user rather than silently weakening acceptance.
 
 ## Exercise the real path
 
@@ -80,6 +99,7 @@ The manifest should contain:
 - exact commands and timeouts;
 - fixture provenance and deterministic seeds;
 - expected outcomes and oracle rationale;
+- exact threshold provenance and workload scope where a tolerance is used;
 - SHA-256 hashes for acceptance scripts, fixtures, and expected data;
 - minimal functional probe observations;
 - positive and negative control observations;

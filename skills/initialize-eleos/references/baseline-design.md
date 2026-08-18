@@ -72,12 +72,19 @@ required by verified semantics, and preserve its provenance. A current-implement
 golden may supplement an independent oracle, but exact equality must not become binding
 solely because it was easy to record.
 
+Do not map a threshold from an old Eleos session or generated artifact into a new
+contract merely because the same repository or component appears. Require a normative
+source whose scope matches the exact metric and workload. A tolerance selected after
+seeing the current result is invalid acceptance evidence.
+
 ## Readiness gate
 
 Do not mark ready unless all answers are evidence-backed:
 
 - Does the test traverse the requested feature path at representative scale?
 - Is expected behavior derived independently from the implementation under test?
+- Does every tolerance have normative provenance applicable to this exact metric and
+  workload, selected independently of the current result?
 - Does current code produce the goal-appropriate pass or intended failure?
 - Does a negative control prove the test rejects wrong behavior?
 - Does a minimal functional probe reach the intended stage and let the oracle decide?
