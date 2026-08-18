@@ -21,9 +21,8 @@ classifiers = [
 ]
 dependencies = [
     "textual>=1.0.0",
-    "litellm>=1.40.0,<=1.50.0",
-    # LiteLLM 1.50 emits invalid-model serializer warnings with newer Pydantic.
-    "pydantic==2.9.2",
+    "litellm>=1.96.2,<2.0.0",
+    "pydantic>=2.10.0,<3.0.0",
 ]
 
 [project.optional-dependencies]

@@ -464,6 +464,32 @@ async def _run_headless(
                 f"({progress.phase})...",
                 flush=True,
             )
+        elif progress.kind == "provider_post_started":
+            print(
+                f"   init: submitting provider POST for LLM request "
+                f"{progress.request_sequence} (attempt {progress.result_chars})...",
+                flush=True,
+            )
+        elif progress.kind == "provider_post_completed":
+            suffix = (
+                "; waiting for the first stream chunk..."
+                if progress.result_preview == "stream" else "."
+            )
+            print(
+                f"   init: provider POST returned a {progress.result_preview} in "
+                f"{progress.elapsed_s:.2f}s (attempt {progress.result_chars})"
+                f"{suffix}",
+                flush=True,
+            )
+        elif progress.kind == "provider_stream_started":
+            print(
+                f"   init: provider stream delivered its first chunk in "
+                f"{progress.elapsed_s:.2f}s total (POST "
+                f"{progress.post_elapsed_s:.2f}s, stream wait "
+                f"{progress.stream_elapsed_s:.2f}s; attempt "
+                f"{progress.result_chars})",
+                flush=True,
+            )
         elif progress.kind == "llm_response":
             usage = progress.usage or {}
             tokens = usage.get("total_tokens")

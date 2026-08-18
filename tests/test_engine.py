@@ -735,8 +735,14 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                     )
 
             provider = AsyncMock(return_value=response_stream())
+            request_progress = []
+            stream_progress = []
             client = CachedLLMClient(
-                Path(directory), request_timeout_s=0.1, total_timeout_s=0.5
+                Path(directory),
+                request_timeout_s=0.1,
+                total_timeout_s=0.5,
+                request_callback=request_progress.append,
+                stream_callback=stream_progress.append,
             )
             with patch("eleos.llm.client._provider_completion", provider):
                 result = await client.complete(
@@ -744,6 +750,21 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             self.assertEqual(result.content, "still working")
+            self.assertEqual(
+                [progress.stage for progress in request_progress],
+                ["post_started", "post_completed"],
+            )
+            self.assertTrue(request_progress[1].streaming)
+            self.assertEqual(
+                [progress.chunk_count for progress in stream_progress],
+                [1, 2, 3],
+            )
+            self.assertTrue(all(progress.attempt == 1 for progress in stream_progress))
+            self.assertGreaterEqual(
+                stream_progress[0].elapsed_s,
+                stream_progress[0].post_elapsed_s,
+            )
+            self.assertGreater(stream_progress[0].stream_elapsed_s, 0)
 
     async def test_first_chunk_timeout_grows_for_the_next_retry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -780,6 +801,47 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider_timeouts, [0.01, 0.015])
             self.assertEqual(persisted_timeouts, [0.015])
             self.assertEqual(client.first_chunk_timeout_s, 0.015)
+
+    async def test_post_timeout_is_distinct_from_first_stream_chunk_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            async def slow_post(**_kwargs):
+                await asyncio.sleep(10)
+
+            with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_ATTEMPTS": "1",
+            }):
+                post_client = CachedLLMClient(
+                    Path(directory) / "post",
+                    request_timeout_s=0.01,
+                    total_timeout_s=0.2,
+                )
+            with patch("eleos.llm.client._provider_completion", slow_post):
+                with self.assertRaises(ProviderUnavailableError) as post_error:
+                    await post_client.complete(
+                        model="test", messages=[{"role": "user", "content": "x"}]
+                    )
+            self.assertIn("POST did not return", str(post_error.exception))
+
+            async def open_silent_stream(**_kwargs):
+                async def response_stream():
+                    await asyncio.sleep(10)
+                    yield None
+                return response_stream()
+
+            with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_ATTEMPTS": "1",
+            }):
+                stream_client = CachedLLMClient(
+                    Path(directory) / "stream",
+                    request_timeout_s=0.01,
+                    total_timeout_s=0.2,
+                )
+            with patch("eleos.llm.client._provider_completion", open_silent_stream):
+                with self.assertRaises(ProviderUnavailableError) as stream_error:
+                    await stream_client.complete(
+                        model="test", messages=[{"role": "user", "content": "x"}]
+                    )
+            self.assertIn("no first chunk", str(stream_error.exception))
 
     async def test_idle_partial_stream_is_discarded_before_retry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

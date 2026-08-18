@@ -50,6 +50,8 @@ from eleos.engine.events import EventBus, EventKind
 from eleos.llm import (
     CachedLLMClient,
     ProviderReconnect,
+    ProviderRequestProgress,
+    ProviderStreamProgress,
     ProviderUnavailableError,
 )
 from eleos.messages import (
@@ -315,6 +317,8 @@ class Agent:
             reconnect_callback=self._provider_reconnect,
             first_chunk_timeout_s=restored_first_chunk_timeout_s,
             first_chunk_timeout_callback=self._persist_first_chunk_timeout,
+            request_callback=self._provider_request_progress,
+            stream_callback=self._provider_stream_progress,
         )
 
         # Tool executor
@@ -340,6 +344,12 @@ class Agent:
         self._session_finish_reason = ""
         self._provider_resume_event = asyncio.Event()
         self._provider_waiting = False
+        self._provider_request_stage = "idle"
+        self._provider_request_attempt = 0
+        self._provider_post_elapsed_s: float | None = None
+        self._provider_stream_attempt = 0
+        self._provider_stream_chunks = 0
+        self._provider_first_chunk_elapsed_s: float | None = None
 
         # One authoritative transcript covers setup, agent events, and tool use.
         self._transcript = TranscriptRecorder(self._artifacts)
@@ -392,7 +402,7 @@ class Agent:
         except RuntimeError:
             return
         deadline = (
-            f" Next first response deadline: {notice.first_chunk_timeout_s:g}s."
+            f" Next initial response deadline: {notice.first_chunk_timeout_s:g}s."
             if notice.first_chunk_timeout_s is not None else ""
         )
         loop.create_task(self._events.emit(
@@ -403,6 +413,47 @@ class Agent:
                 role="error",
             ),
         ))
+
+    def _provider_request_progress(self, progress: ProviderRequestProgress) -> None:
+        """Track whether an attempt is blocked in POST or in its response stream."""
+        self._provider_request_attempt = progress.attempt
+        self._provider_request_stage = progress.stage
+        if progress.stage == "post_started":
+            self._provider_post_elapsed_s = None
+            self._provider_stream_attempt = progress.attempt
+            self._provider_stream_chunks = 0
+            self._provider_first_chunk_elapsed_s = None
+        elif progress.stage == "post_completed":
+            self._provider_post_elapsed_s = progress.elapsed_s
+        if hasattr(self, "_transcript"):
+            self._log_transcript("provider_request_progress", {
+                "actor": "harness",
+                "attempt": progress.attempt,
+                "stage": progress.stage,
+                "elapsed_s": progress.elapsed_s,
+                "streaming": progress.streaming,
+            })
+
+    def _provider_stream_progress(self, progress: ProviderStreamProgress) -> None:
+        """Retain bounded stream evidence for accurate progress reporting."""
+        first_chunk = (
+            progress.attempt != self._provider_stream_attempt
+            or progress.chunk_count == 1
+        )
+        if first_chunk:
+            self._provider_stream_attempt = progress.attempt
+            self._provider_first_chunk_elapsed_s = progress.elapsed_s
+            if hasattr(self, "_transcript"):
+                self._log_transcript("provider_stream_started", {
+                    "actor": "harness",
+                    "attempt": progress.attempt,
+                    "first_chunk_elapsed_s": progress.elapsed_s,
+                    "post_elapsed_s": progress.post_elapsed_s,
+                    "stream_elapsed_s": progress.stream_elapsed_s,
+                })
+        self._provider_request_stage = "streaming"
+        self._provider_post_elapsed_s = progress.post_elapsed_s
+        self._provider_stream_chunks = progress.chunk_count
 
     def _restored_first_chunk_timeout(self) -> float | None:
         state = self._artifacts.read_json(_LLM_TIMEOUT_STATE_ARTIFACT)
@@ -627,6 +678,18 @@ class Agent:
             self._provider_resume_event = asyncio.Event()
         if not hasattr(self, "_provider_waiting"):
             self._provider_waiting = False
+        if not hasattr(self, "_provider_request_stage"):
+            self._provider_request_stage = "idle"
+        if not hasattr(self, "_provider_request_attempt"):
+            self._provider_request_attempt = 0
+        if not hasattr(self, "_provider_post_elapsed_s"):
+            self._provider_post_elapsed_s = None
+        if not hasattr(self, "_provider_stream_attempt"):
+            self._provider_stream_attempt = 0
+        if not hasattr(self, "_provider_stream_chunks"):
+            self._provider_stream_chunks = 0
+        if not hasattr(self, "_provider_first_chunk_elapsed_s"):
+            self._provider_first_chunk_elapsed_s = None
 
     def add_user_context(self, text: str) -> None:
         """Queue user information for the current and future agent conversations."""
@@ -1335,6 +1398,12 @@ class Agent:
     ):
         """Keep frontends informed while a provider request is pending."""
         self._ensure_control_state()
+        self._provider_request_stage = "post_started"
+        self._provider_request_attempt = 1
+        self._provider_post_elapsed_s = None
+        self._provider_stream_attempt = 0
+        self._provider_stream_chunks = 0
+        self._provider_first_chunk_elapsed_s = None
         task = asyncio.create_task(self._llm.complete(**kwargs))
         reject_wait = asyncio.create_task(self._direction_reject_event.wait())
         finish_wait = asyncio.create_task(self._session_finish_event.wait())
@@ -1354,9 +1423,31 @@ class Agent:
                 if task in done:
                     return await task
                 elapsed_s += interval_s
+                if self._provider_stream_chunks:
+                    post_detail = (
+                        f", POST returned at {self._provider_post_elapsed_s:.2f}s"
+                        if self._provider_post_elapsed_s is not None else ""
+                    )
+                    detail = (
+                        f"is streaming from the provider ({elapsed_s:g}s; "
+                        f"attempt {self._provider_stream_attempt}, "
+                        f"{self._provider_stream_chunks} chunks{post_detail}, first chunk at "
+                        f"{self._provider_first_chunk_elapsed_s:.2f}s)..."
+                    )
+                elif self._provider_request_stage == "post_completed":
+                    detail = (
+                        "has an open provider response stream and is waiting for its "
+                        f"first chunk ({elapsed_s:g}s total; attempt "
+                        f"{self._provider_request_attempt}, POST returned at "
+                        f"{self._provider_post_elapsed_s:.2f}s)..."
+                    )
+                else:
+                    detail = (
+                        "is waiting for the provider POST to return "
+                        f"({elapsed_s:g}s; attempt {self._provider_request_attempt})..."
+                    )
                 await self._log(
-                    f"  {state_name}: LLM request {request_sequence} is still waiting for "
-                    f"the provider ({elapsed_s:g}s)...",
+                    f"  {state_name}: LLM request {request_sequence} {detail}",
                     role="system",
                 )
         finally:

@@ -13,7 +13,12 @@ from eleos.core.conversation import Conversation
 from eleos.core.session_artifacts import SessionArtifacts
 from eleos.core.source_manager import SourceManager
 from eleos.core.user_input import UserInputMailbox
-from eleos.llm.client import CompletionResult, ProviderUnavailableError
+from eleos.llm.client import (
+    CompletionResult,
+    ProviderRequestProgress,
+    ProviderStreamProgress,
+    ProviderUnavailableError,
+)
 from eleos.messages import AgentState, OptimizationState
 from eleos.projects import OptimizationMode, SessionGoal
 from eleos.shell.runner import RunResult
@@ -681,7 +686,85 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.content, "done")
         self.assertGreaterEqual(agent._log.await_count, 2)
-        self.assertIn("still waiting", agent._log.await_args_list[0].args[0])
+        self.assertIn(
+            "waiting for the provider POST to return",
+            agent._log.await_args_list[0].args[0],
+        )
+
+    async def test_provider_progress_distinguishes_open_stream_from_pending_post(self) -> None:
+        agent = object.__new__(Agent)
+
+        class OpenStreamLLM:
+            async def complete(self, **_kwargs):
+                agent._provider_request_progress(ProviderRequestProgress(
+                    attempt=1,
+                    stage="post_started",
+                    elapsed_s=0.0,
+                ))
+                await asyncio.sleep(0.005)
+                agent._provider_request_progress(ProviderRequestProgress(
+                    attempt=1,
+                    stage="post_completed",
+                    elapsed_s=0.004,
+                    streaming=True,
+                ))
+                await asyncio.sleep(0.03)
+                return CompletionResult(content="done")
+
+        agent._llm = OpenStreamLLM()
+        agent._LLM_PROGRESS_INTERVAL_S = 0.01
+        agent._log = AsyncMock()
+
+        await agent._complete_with_progress(
+            state_name="branch",
+            request_sequence=1,
+            model="test",
+            messages=[],
+        )
+
+        messages = [call.args[0] for call in agent._log.await_args_list]
+        self.assertTrue(any(
+            "has an open provider response stream" in item for item in messages
+        ))
+        self.assertTrue(any("POST returned at 0.00s" in item for item in messages))
+
+    async def test_provider_progress_reports_active_stream_chunks(self) -> None:
+        agent = object.__new__(Agent)
+
+        class StreamingLLM:
+            async def complete(self, **_kwargs):
+                agent._provider_request_progress(ProviderRequestProgress(
+                    attempt=1,
+                    stage="post_completed",
+                    elapsed_s=0.003,
+                    streaming=True,
+                ))
+                await asyncio.sleep(0.005)
+                agent._provider_stream_progress(ProviderStreamProgress(
+                    attempt=1,
+                    chunk_count=1,
+                    elapsed_s=0.004,
+                    post_elapsed_s=0.003,
+                    stream_elapsed_s=0.001,
+                ))
+                await asyncio.sleep(0.03)
+                return CompletionResult(content="done")
+
+        agent._llm = StreamingLLM()
+        agent._LLM_PROGRESS_INTERVAL_S = 0.01
+        agent._log = AsyncMock()
+
+        result = await agent._complete_with_progress(
+            state_name="branch",
+            request_sequence=1,
+            model="test",
+            messages=[],
+        )
+
+        self.assertEqual(result.content, "done")
+        messages = [call.args[0] for call in agent._log.await_args_list]
+        self.assertTrue(any("is streaming from the provider" in item for item in messages))
+        self.assertTrue(any("first chunk at 0.00s" in item for item in messages))
 
     def test_read_tools_can_inspect_external_paths_but_edits_stay_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

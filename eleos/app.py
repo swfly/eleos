@@ -257,6 +257,28 @@ class EleosApp(App):
                 f"Init: LLM request {progress.request_sequence} started "
                 f"({progress.phase})..."
             )
+        elif progress.kind == "provider_post_started":
+            text = (
+                f"Init: submitting provider POST for LLM request "
+                f"{progress.request_sequence} (attempt {progress.result_chars})..."
+            )
+        elif progress.kind == "provider_post_completed":
+            suffix = (
+                "; waiting for the first stream chunk..."
+                if progress.result_preview == "stream" else "."
+            )
+            text = (
+                f"Init: provider POST returned a {progress.result_preview} in "
+                f"{progress.elapsed_s:.2f}s (attempt {progress.result_chars})"
+                f"{suffix}"
+            )
+        elif progress.kind == "provider_stream_started":
+            text = (
+                f"Init: provider stream delivered its first chunk in "
+                f"{progress.elapsed_s:.2f}s total (POST {progress.post_elapsed_s:.2f}s, "
+                f"stream wait {progress.stream_elapsed_s:.2f}s; attempt "
+                f"{progress.result_chars})."
+            )
         elif progress.kind == "llm_response":
             usage = progress.usage or {}
             token_text = (

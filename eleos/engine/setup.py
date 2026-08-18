@@ -24,6 +24,8 @@ from eleos.core.user_input import UserInputMailbox
 from eleos.llm import (
     CachedLLMClient,
     ProviderReconnect,
+    ProviderRequestProgress,
+    ProviderStreamProgress,
     ProviderUnavailableError,
 )
 from eleos.projects import (
@@ -278,6 +280,8 @@ class SetupProgress:
     result_preview: str | None = None
     usage: dict[str, int] | None = None
     cache_hit: bool = False
+    post_elapsed_s: float | None = None
+    stream_elapsed_s: float | None = None
 
 
 def _compact_progress_text(value: str, limit: int) -> str:
@@ -577,6 +581,8 @@ class SetupAssistant:
             self.project_dir,
             enabled=cache_enabled,
             reconnect_callback=self._provider_reconnect,
+            request_callback=self._provider_request_progress,
+            stream_callback=self._provider_stream_progress,
         )
         self._source_manager = SourceManager(self.project_dir)
         self.messages: list[dict] = [
@@ -667,6 +673,35 @@ class SetupAssistant:
             phase="provider reconnect",
             elapsed_s=notice.delay_s,
             result_preview=redact_sensitive_text(notice.error)[:1000],
+        ))
+
+    def _provider_request_progress(self, progress: ProviderRequestProgress) -> None:
+        self._emit_progress(SetupProgress(
+            kind=f"provider_{progress.stage}",
+            request_sequence=self._llm_request_sequence,
+            phase="provider POST",
+            elapsed_s=progress.elapsed_s,
+            result_chars=progress.attempt,
+            result_preview=(
+                "stream" if progress.streaming is True else
+                "complete response" if progress.streaming is False else None
+            ),
+            post_elapsed_s=(
+                progress.elapsed_s if progress.stage == "post_completed" else None
+            ),
+        ))
+
+    def _provider_stream_progress(self, progress: ProviderStreamProgress) -> None:
+        if progress.chunk_count != 1:
+            return
+        self._emit_progress(SetupProgress(
+            kind="provider_stream_started",
+            request_sequence=self._llm_request_sequence,
+            phase="provider stream",
+            elapsed_s=progress.elapsed_s,
+            result_chars=progress.attempt,
+            post_elapsed_s=progress.post_elapsed_s,
+            stream_elapsed_s=progress.stream_elapsed_s,
         ))
 
     async def start(self) -> SetupReply:

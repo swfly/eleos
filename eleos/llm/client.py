@@ -63,8 +63,37 @@ class ProviderReconnect:
     first_chunk_timeout_s: float | None = None
 
 
-class FirstChunkTimeoutError(TimeoutError):
-    """The provider produced no response data before the adaptive deadline."""
+@dataclass(frozen=True)
+class ProviderRequestProgress:
+    """One lifecycle transition for a provider POST attempt."""
+
+    attempt: int
+    stage: str
+    elapsed_s: float
+    streaming: bool | None = None
+
+
+@dataclass(frozen=True)
+class ProviderStreamProgress:
+    """One parsed provider stream chunk observed by Eleos."""
+
+    attempt: int
+    chunk_count: int
+    elapsed_s: float
+    post_elapsed_s: float
+    stream_elapsed_s: float
+
+
+class InitialResponseTimeoutError(TimeoutError):
+    """The provider produced no initial response before the adaptive deadline."""
+
+
+class ProviderPostTimeoutError(InitialResponseTimeoutError):
+    """The provider POST did not return a response object in time."""
+
+
+class FirstChunkTimeoutError(InitialResponseTimeoutError):
+    """An opened response stream did not produce its first chunk in time."""
 
 
 class ProviderUnavailableError(ConnectionError):
@@ -161,6 +190,8 @@ class CachedLLMClient:
         total_timeout_s: float | None = None,
         first_chunk_timeout_s: float | None = None,
         first_chunk_timeout_callback: Callable[[float], None] | None = None,
+        request_callback: Callable[[ProviderRequestProgress], None] | None = None,
+        stream_callback: Callable[[ProviderStreamProgress], None] | None = None,
     ) -> None:
         self.cache = PersistentCache(project_dir / ".eleos" / "cache", enabled=enabled)
         if request_timeout_s is None:
@@ -189,6 +220,8 @@ class CachedLLMClient:
             max(request_timeout_s, first_chunk_timeout_s), total_timeout_s
         )
         self.first_chunk_timeout_callback = first_chunk_timeout_callback
+        self.request_callback = request_callback
+        self.stream_callback = stream_callback
         self.reconnect_initial_s = _positive_env_float(
             "ELEOS_LLM_RECONNECT_INITIAL_S", _DEFAULT_RECONNECT_INITIAL_S
         )
@@ -272,7 +305,8 @@ class CachedLLMClient:
                 try:
                     provider_request["timeout"] = self.first_chunk_timeout_s
                     content, tool_calls, usage = await self._complete_once(
-                        provider_request
+                        provider_request,
+                        attempt=reconnects + 1,
                     )
                     break
                 except asyncio.CancelledError:
@@ -281,7 +315,7 @@ class CachedLLMClient:
                     if not is_transient_provider_error(error):
                         raise
                     next_first_chunk_timeout_s = None
-                    if isinstance(error, FirstChunkTimeoutError):
+                    if isinstance(error, InitialResponseTimeoutError):
                         self._increase_first_chunk_timeout()
                         next_first_chunk_timeout_s = self.first_chunk_timeout_s
                     reconnects += 1
@@ -328,38 +362,54 @@ class CachedLLMClient:
             )
 
     async def _complete_once(
-        self, provider_request: dict[str, Any]
+        self, provider_request: dict[str, Any], *, attempt: int = 1
     ) -> tuple[str | None, list[dict[str, Any]], dict[str, int]]:
         """Consume one provider attempt, bounding silence and total stream time."""
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         initial_timeout = min(self.first_chunk_timeout_s, self.total_timeout_s)
+        self._notify_request_progress(ProviderRequestProgress(
+            attempt=attempt,
+            stage="post_started",
+            elapsed_s=0.0,
+        ))
         try:
             response = await asyncio.wait_for(
                 _provider_completion(**provider_request), timeout=initial_timeout
             )
         except asyncio.TimeoutError as error:
             error_type = (
-                FirstChunkTimeoutError
+                ProviderPostTimeoutError
                 if self.first_chunk_timeout_s < self.total_timeout_s
                 else TimeoutError
             )
             raise error_type(
-                f"LLM provider produced no response within {initial_timeout:g}s"
+                "LLM provider POST did not return a response stream within "
+                f"{initial_timeout:g}s"
             ) from error
 
-        remaining_s = self.total_timeout_s - (loop.time() - started_at)
+        post_elapsed_s = loop.time() - started_at
+        streaming = hasattr(response, "__aiter__")
+        self._notify_request_progress(ProviderRequestProgress(
+            attempt=attempt,
+            stage="post_completed",
+            elapsed_s=post_elapsed_s,
+            streaming=streaming,
+        ))
+        remaining_s = self.total_timeout_s - post_elapsed_s
         if remaining_s <= 0:
             await self._close_stream(response)
             raise TimeoutError(
                 f"LLM provider exceeded the {self.total_timeout_s:g}s total timeout"
             )
-        if not hasattr(response, "__aiter__"):
+        if not streaming:
             return self._parse_complete_response(response)
         return await self._consume_stream(
             response,
             remaining_s,
             first_chunk_timeout_s=self.first_chunk_timeout_s,
+            attempt=attempt,
+            post_elapsed_s=post_elapsed_s,
         )
 
     async def _consume_stream(
@@ -368,6 +418,8 @@ class CachedLLMClient:
         total_timeout_s: float,
         *,
         first_chunk_timeout_s: float,
+        attempt: int = 1,
+        post_elapsed_s: float = 0.0,
     ) -> tuple[str | None, list[dict[str, Any]], dict[str, int]]:
         content_parts: list[str] = []
         accumulated_calls: dict[int, dict[str, list[str]]] = {}
@@ -376,6 +428,7 @@ class CachedLLMClient:
         started_at = loop.time()
         iterator = stream.__aiter__()
         received_chunk = False
+        chunk_count = 0
         try:
             while True:
                 remaining_s = total_timeout_s - (loop.time() - started_at)
@@ -400,7 +453,10 @@ class CachedLLMClient:
                         )
                     else:
                         detail = (
-                            "LLM stream produced no data for "
+                            "LLM response stream produced no first chunk for "
+                            f"{idle_timeout_s:g}s"
+                            if not received_chunk else
+                            "LLM response stream produced no further data for "
                             f"{idle_timeout_s:g}s"
                         )
                     error_type = (
@@ -411,6 +467,20 @@ class CachedLLMClient:
                     raise error_type(detail) from error
 
                 received_chunk = True
+                chunk_count += 1
+                if self.stream_callback is not None:
+                    try:
+                        self.stream_callback(ProviderStreamProgress(
+                            attempt=attempt,
+                            chunk_count=chunk_count,
+                            elapsed_s=post_elapsed_s + loop.time() - started_at,
+                            post_elapsed_s=post_elapsed_s,
+                            stream_elapsed_s=loop.time() - started_at,
+                        ))
+                    except Exception:
+                        _LOG.debug(
+                            "LLM stream progress callback failed", exc_info=True
+                        )
 
                 chunk_usage = self._usage_from_response(chunk)
                 if chunk_usage:
@@ -453,6 +523,14 @@ class CachedLLMClient:
             for _index, parts in sorted(accumulated_calls.items())
         ]
         return "".join(content_parts) if content_parts else None, tool_calls, usage
+
+    def _notify_request_progress(self, progress: ProviderRequestProgress) -> None:
+        if self.request_callback is None:
+            return
+        try:
+            self.request_callback(progress)
+        except Exception:
+            _LOG.debug("LLM request progress callback failed", exc_info=True)
 
     @classmethod
     def _parse_complete_response(
