@@ -7,10 +7,16 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual import events
-from textual.widgets import Input, RichLog
+from textual.widgets import RichLog, TextArea
 
 from eleos.ui.dashboard import Dashboard
-from eleos.ui.dialog import DialogZone, ObserverZone
+from eleos.ui.dialog import (
+    DialogSubmit,
+    DialogZone,
+    ObserverSubmit,
+    ObserverZone,
+    _BoundedRichLog,
+)
 from eleos.app import EleosApp
 from eleos.engine.setup import SetupProgress
 from eleos.messages import AgentState, OptimizationState
@@ -52,6 +58,30 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     result_chars=1,
                     result_preview="AuthenticationError: invalid API key [REDACTED]",
                 ))
+                app._show_setup_progress(SetupProgress(
+                    kind="provider_post_started",
+                    request_sequence=2,
+                    phase="provider POST",
+                    result_chars=1,
+                ))
+                app._show_setup_progress(SetupProgress(
+                    kind="provider_post_completed",
+                    request_sequence=2,
+                    phase="provider POST",
+                    elapsed_s=1.25,
+                    result_chars=1,
+                    result_preview="stream",
+                    post_elapsed_s=1.25,
+                ))
+                app._show_setup_progress(SetupProgress(
+                    kind="provider_stream_started",
+                    request_sequence=2,
+                    phase="provider stream",
+                    elapsed_s=1.5,
+                    result_chars=1,
+                    post_elapsed_s=1.25,
+                    stream_elapsed_s=0.25,
+                ))
                 await pilot.pause()
 
             session_log = root / ".eleos" / "session.log"
@@ -59,6 +89,9 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
             content = session_log.read_text(encoding="utf-8")
             self.assertIn("provider request paused after 1 attempt", content)
             self.assertIn("AuthenticationError: invalid API key [REDACTED]", content)
+            self.assertIn("submitting provider POST", content)
+            self.assertIn("POST returned a stream in 1.25s", content)
+            self.assertIn("first chunk in 1.50s total", content)
 
     async def test_agent_and_observer_are_independent_conversations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -87,7 +120,44 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("direction means", agent_text)
                 self.assertIn("direction means", observer_text)
                 self.assertNotIn("worker selected", observer_text)
-                self.assertEqual(len(app.query(Input)), 2)
+                self.assertEqual(len(app.query(TextArea)), 2)
+
+    async def test_multiline_composers_insert_newlines_and_submit_complete_text(self) -> None:
+        class SubmitHost(_LayoutHost):
+            def __init__(self) -> None:
+                super().__init__()
+                self.agent_submissions = []
+                self.observer_submissions = []
+
+            def on_dialog_submit(self, message: DialogSubmit) -> None:
+                self.agent_submissions.append(message.value)
+
+            def on_observer_submit(self, message: ObserverSubmit) -> None:
+                self.observer_submissions.append(message.value)
+
+        app = SubmitHost()
+        async with app.run_test(size=(140, 30)) as pilot:
+            agent_input = app.query_one("#dialog-input", TextArea)
+            agent_input.text = "first line"
+            agent_input.move_cursor((0, len("first line")))
+            agent_input.focus()
+            await pilot.press("enter")
+            agent_input.insert("second line")
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+
+            observer_input = app.query_one("#observer-input", TextArea)
+            observer_input.text = "question one\nquestion two"
+            await pilot.click("#observer-send")
+            await pilot.pause()
+
+            self.assertEqual(app.agent_submissions, ["first line\nsecond line"])
+            self.assertEqual(
+                app.observer_submissions,
+                ["question one\nquestion two"],
+            )
+            self.assertEqual(agent_input.text, "")
+            self.assertEqual(observer_input.text, "")
 
     async def test_observer_append_preserves_its_scrolled_view(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -136,11 +206,11 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(log.scroll_y, 0)
 
                 log.scroll_home(animate=False)
-                dialog.query_one(Input).focus()
+                dialog.query_one(TextArea).focus()
                 await pilot.pause()
                 await pilot._post_mouse_events(
                     [events.MouseScrollDown],
-                    widget=dialog.query_one(Input),
+                    widget=dialog.query_one(TextArea),
                     offset=(1, 1),
                     times=3,
                 )
@@ -212,6 +282,25 @@ class DialogBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(log.scroll_y, position)
                 self.assertFalse(log.show_horizontal_scrollbar)
                 self.assertEqual(log.max_scroll_x, 0)
+
+    async def test_immediate_append_does_not_undo_user_scroll(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app = _DialogHost()
+            async with app.run_test(size=(60, 14)) as pilot:
+                dialog = app.query_one(DialogZone)
+                dialog._log_file = Path(directory) / "session.log"
+                log = dialog.query_one(_BoundedRichLog)
+                for index in range(40):
+                    dialog.post_log(f"line {index}")
+                await pilot.pause()
+
+                log.user_scroll_up(page=True)
+                position = log.scroll_y
+                dialog.post_log("arrived in the same refresh cycle")
+                await pilot.pause()
+
+                self.assertFalse(log.follow_tail)
+                self.assertEqual(log.scroll_y, position)
 
     async def test_dialog_uses_more_width_than_dashboard(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

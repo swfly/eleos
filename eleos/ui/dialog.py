@@ -9,8 +9,11 @@ from pathlib import Path
 
 from textual import events
 from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal
 from textual.geometry import Size
-from textual.widgets import Input, RichLog, Static
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
+from textual.widgets import Button, RichLog, Static, TextArea
 from textual.widget import Widget
 from textual.message import Message
 
@@ -24,7 +27,13 @@ _VISIBLE_LOG_TRIM_AT = 2_500
 class _BoundedRichLog(RichLog):
     """Keep a responsive recent window while the complete log remains on disk."""
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.follow_tail = True
+
     def write(self, content, *args, **kwargs):
+        if "scroll_end" in kwargs:
+            self.follow_tail = kwargs["scroll_end"] is True
         previous_scroll_y = self.scroll_y
         result = super().write(content, *args, **kwargs)
         if len(self.lines) <= _VISIBLE_LOG_TRIM_AT:
@@ -46,6 +55,57 @@ class _BoundedRichLog(RichLog):
                 immediate=True,
             )
         return result
+
+    def user_scroll_up(self, *, page: bool = False) -> None:
+        """Move immediately and stop new messages from reclaiming the viewport."""
+        self.follow_tail = False
+        distance = max(1, self.size.height - 1) if page else 2
+        self.scroll_to(
+            y=max(0, self.scroll_y - distance),
+            animate=False,
+            immediate=True,
+        )
+
+    def user_scroll_down(self, *, page: bool = False) -> None:
+        distance = max(1, self.size.height - 1) if page else 2
+        target = min(self.max_scroll_y, self.scroll_y + distance)
+        self.follow_tail = target >= self.max_scroll_y
+        self.scroll_to(y=target, animate=False, immediate=True)
+
+    def scroll_home(self, *args, **kwargs) -> None:
+        self.follow_tail = False
+        super().scroll_home(*args, **kwargs)
+
+    def scroll_end(self, *args, **kwargs) -> None:
+        self.follow_tail = True
+        super().scroll_end(*args, **kwargs)
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self.user_scroll_up()
+        event.stop()
+
+    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self.user_scroll_down()
+        event.stop()
+
+    def _on_scroll_to(self, message: ScrollTo) -> None:
+        target_y = self.scroll_y if message.y is None else message.y
+        self.follow_tail = target_y >= self.max_scroll_y
+        self.scroll_to(
+            x=message.x,
+            y=message.y,
+            animate=False,
+            immediate=True,
+        )
+        message.stop()
+
+    def _on_scroll_up(self, message: ScrollUp) -> None:
+        self.user_scroll_up(page=True)
+        message.stop()
+
+    def _on_scroll_down(self, message: ScrollDown) -> None:
+        self.user_scroll_down(page=True)
+        message.stop()
 
 
 def _targets_log(event: events.MouseEvent, log: RichLog) -> bool:
@@ -72,6 +132,27 @@ class ObserverSubmit(Message):
     def __init__(self, value: str) -> None:
         super().__init__()
         self.value = value
+
+
+class _TextSubmitted(Message):
+    """Internal submission event shared by both multiline composers."""
+
+    def __init__(self, text_area: TextArea) -> None:
+        super().__init__()
+        self.text_area = text_area
+        self.value = text_area.text
+
+
+class _MultilineInput(TextArea):
+    """Multiline text editor with terminal-friendly explicit submission keys."""
+
+    BINDINGS = [
+        Binding("ctrl+enter", "submit", show=False),
+        Binding("ctrl+s", "submit", show=False),
+    ]
+
+    def action_submit(self) -> None:
+        self.post_message(_TextSubmitted(self))
 
 
 class DialogZone(Widget):
@@ -103,9 +184,21 @@ class DialogZone(Widget):
         scrollbar-size-vertical: 3;
     }
 
-    DialogZone > Input {
+    DialogZone > .composer {
         dock: bottom;
+        height: 6;
+    }
+
+    DialogZone > .composer > TextArea {
+        width: 1fr;
+        height: 100%;
+    }
+
+    DialogZone > .composer > Button {
+        width: 8;
+        min-width: 8;
         height: 3;
+        margin-top: 1;
     }
     """
 
@@ -125,18 +218,29 @@ class DialogZone(Widget):
             auto_scroll=False,
             id="dialog-log",
         )
-        yield Input(
-            placeholder="Add context, /ask, /reject [reason], or /finish [reason]",
-            id="dialog-input",
-        )
+        with Horizontal(classes="composer") as composer:
+            composer.styles.height = 6
+            composer.styles.dock = "bottom"
+            yield _MultilineInput(
+                placeholder="Add context, /ask, /reject [reason], or /finish [reason]",
+                soft_wrap=True,
+                show_line_numbers=False,
+                id="dialog-input",
+            )
+            yield Button("Send", id="dialog-send", variant="primary")
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on__text_submitted(self, event: _TextSubmitted) -> None:
         """Handle user input submission."""
         value = event.value.strip()
         if not value:
             return
-        event.input.clear()
+        event.text_area.clear()
+        event.text_area.focus()
         self.post_message(DialogSubmit(value))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "dialog-send":
+            self.query_one("#dialog-input", _MultilineInput).action_submit()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         """Scroll the log even when the pointer is over the input or pane chrome."""
@@ -153,18 +257,12 @@ class DialogZone(Widget):
         event.stop()
 
     def scroll_log_up(self, *, page: bool = False) -> None:
-        log = self.query_one("#dialog-log", RichLog)
-        if page:
-            log.scroll_page_up(animate=False)
-        else:
-            log.scroll_up(animate=False)
+        log = self.query_one("#dialog-log", _BoundedRichLog)
+        log.user_scroll_up(page=page)
 
     def scroll_log_down(self, *, page: bool = False) -> None:
-        log = self.query_one("#dialog-log", RichLog)
-        if page:
-            log.scroll_page_down(animate=False)
-        else:
-            log.scroll_down(animate=False)
+        log = self.query_one("#dialog-log", _BoundedRichLog)
+        log.user_scroll_down(page=page)
 
     def post_log(self, text: str, role: str = "system") -> None:
         """Append a message to the log with role-based styling."""
@@ -180,7 +278,7 @@ class DialogZone(Widget):
         style = style_map.get(role, "")
 
         rich_text = Text(text, style=style)
-        follow_tail = log.is_vertical_scroll_end
+        follow_tail = log.follow_tail
         log.write(rich_text, scroll_end=follow_tail)
 
         # Write to log file
@@ -214,9 +312,21 @@ class ObserverZone(Widget):
         scrollbar-size-vertical: 3;
     }
 
-    ObserverZone > Input {
+    ObserverZone > .composer {
         dock: bottom;
+        height: 6;
+    }
+
+    ObserverZone > .composer > TextArea {
+        width: 1fr;
+        height: 100%;
+    }
+
+    ObserverZone > .composer > Button {
+        width: 8;
+        min-width: 8;
         height: 3;
+        margin-top: 1;
     }
     """
 
@@ -236,19 +346,30 @@ class ObserverZone(Widget):
             auto_scroll=False,
             id="observer-log",
         )
-        yield Input(
-            placeholder="Ask about the recorded session",
-            id="observer-input",
-        )
+        with Horizontal(classes="composer") as composer:
+            composer.styles.height = 6
+            composer.styles.dock = "bottom"
+            yield _MultilineInput(
+                placeholder="Ask about the recorded session",
+                soft_wrap=True,
+                show_line_numbers=False,
+                id="observer-input",
+            )
+            yield Button("Send", id="observer-send", variant="warning")
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on__text_submitted(self, event: _TextSubmitted) -> None:
         """Send natural-language questions only to the Observer."""
         value = event.value.strip()
         if not value:
             return
-        event.input.clear()
+        event.text_area.clear()
+        event.text_area.focus()
         self.post_log(value, role="user")
         self.post_message(ObserverSubmit(value))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "observer-send":
+            self.query_one("#observer-input", _MultilineInput).action_submit()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         if _targets_log(event, self.query_one("#observer-log", RichLog)):
@@ -263,18 +384,12 @@ class ObserverZone(Widget):
         event.stop()
 
     def scroll_log_up(self, *, page: bool = False) -> None:
-        log = self.query_one("#observer-log", RichLog)
-        if page:
-            log.scroll_page_up(animate=False)
-        else:
-            log.scroll_up(animate=False)
+        log = self.query_one("#observer-log", _BoundedRichLog)
+        log.user_scroll_up(page=page)
 
     def scroll_log_down(self, *, page: bool = False) -> None:
-        log = self.query_one("#observer-log", RichLog)
-        if page:
-            log.scroll_page_down(animate=False)
-        else:
-            log.scroll_down(animate=False)
+        log = self.query_one("#observer-log", _BoundedRichLog)
+        log.user_scroll_down(page=page)
 
     def post_log(self, text: str, role: str = "observer") -> None:
         """Append one Observer conversation message without moving a scrolled view."""
@@ -286,7 +401,7 @@ class ObserverZone(Widget):
             "error": "red bold",
         }
         rich_text = Text(text, style=style_map.get(role, ""))
-        follow_tail = log.is_vertical_scroll_end
+        follow_tail = log.follow_tail
         log.write(rich_text, scroll_end=follow_tail)
         with open(self._log_file, "a", encoding="utf-8") as handle:
             handle.write(text + "\n")
