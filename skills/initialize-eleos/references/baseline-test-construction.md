@@ -138,5 +138,7 @@ a no-op merely because caches are populated.
 Do not make the workload cheaper to reduce test time. Report an unaffordable faithful
 workload as a constraint rather than silently changing it.
 
-Stop after functional validation. Do not collect performance samples or summarize
-timing statistics. Eleos preflight establishes the initial measurement.
+Stop local probing after functional validation; do not run a separate preliminary
+benchmark or summarize timing statistics. Complete the real Eleos launch acceptance
+in [baseline-design.md](baseline-design.md#launch-acceptance) before reporting the kit
+ready. Its automatic preflight establishes the initial measurement.

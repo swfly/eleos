@@ -7,6 +7,8 @@ description: Build a trustworthy executable baseline for an Eleos optimization o
 
 Treat the executable baseline as the product. Treat the initialization prompt as a
 small handoff generated from that baseline, never as a substitute for it.
+Before reporting a kit ready, launch it through real Eleos Init and automatic
+preflight and verify that the Agent reaches its transaction-free strategy boundary.
 
 ## Required references
 
@@ -37,6 +39,10 @@ Read all references before acting:
   and state transitions.
 - Reuse an existing test only if it exercises the requested path, has an independent
   correctness oracle, is repeatable, and rejects relevant wrong behavior.
+- Keep required validation on the critical candidate path to the smallest independent
+  correctness checks that protect the stated claim. Do not make a full regression
+  suite required merely because it exists; record broad or slow diagnostics as
+  optional evidence when they are useful.
 - Treat prior `.eleos` sessions, transcripts, manifests, prompts, reports, and other
   generated run artifacts as investigative leads only. They are not specifications and
   cannot authorize a threshold or constraint for a new workload.
@@ -51,12 +57,37 @@ When no trustworthy test exists, create one. Do not stop at a test plan.
 
 Build the smallest kit that faithfully establishes the claim:
 
+For a new revision use [freeze_kit.py](scripts/freeze_kit.py) with the explicit
+recipe described in [baseline-design.md](references/baseline-design.md#freezing-a-revision).
+Capture editable source identities from the actual working tree separately from
+immutable acceptance inputs. Give Init literal verified artifact paths.
+
 - a workload driver or bounded reproducer;
 - representative deterministic fixtures and state preparation;
 - an oracle derived independently from the implementation under test;
 - a completion/freshness signal for the current run;
 - validation that compares observed behavior with the oracle;
 - a manifest containing commands, expected outcomes, provenance, and file hashes.
+
+If the workload uses an executable, library, generated file, or configured build
+tree, also establish how that artifact is rebuilt after a source change. Record an
+exact preparation command with its complete argv, cwd, environment, stdin, toolchain
+paths, generator, and dependency prerequisites. Run that preparation command after
+making a harmless source or build-input timestamp change when possible, restoring
+the original timestamps afterward. Use automatic preflight's stale-input check for
+this proof when it covers those inputs. Verify the resulting artifacts with the same
+integrity and semantic checks used for acceptance, not just a successful build exit.
+Inspect preparation side effects, including dependency rebuilds and staging copies;
+a generated artifact cannot also be pinned as an immutable input if preparation
+legitimately overwrites it. If a
+repeatable rebuild command cannot be verified, set `status` to `needs-baseline-work`
+and list the missing environment or dependency under `unresolved_limitations`; do not
+hand off a kit that relies on an already-current artifact.
+
+Never delete, move, or clean an existing project build tree while probing a baseline.
+Use read-only inspection or a separate scratch directory outside the project when a
+clean configuration is necessary. Eleos owns cleanup only under its validated
+`.eleos/build/...` and `.eleos/measurements/...` reset paths.
 
 Do not modify the production implementation to make the kit pass. A maintainable test
 may be added to the project when appropriate, but freeze the acceptance copy or its
@@ -88,9 +119,18 @@ durable baseline directory approved by the user; never scatter external files.
 - For optimization, prove current code passes correctness before handing measurement to
   Eleos.
 
-Do not pre-benchmark. Do not collect timing samples, averages, variance, percentiles,
-repeat counts, machine statistics, or initial metric distributions for the prompt.
-Eleos preflight owns the pilot, initial measurement statistics, and repeat selection.
+Let the real preflight be the first complete functional run when it covers the
+claim. Test the output probe with a valid result whose diagnostic value differs:
+exact stdout must stay identical while the full diagnostic remains inspectable.
+Exercise the same validator with a binding violation and require failure.
+After a native crash preserve its run directory, per-process exit code, stderr
+and last completed stage. Replay the failing invocation with the same inputs and
+environment to distinguish a reproducible crash from an intermittent failure.
+A later pass does not erase the failure; retain both records and its uncertainty.
+
+Do not run a separate preliminary benchmark or collect performance statistics for the
+prompt. The required real Eleos launch check below uses automatic preflight, which
+owns the pilot, initial measurement statistics, and repeat selection.
 A probe wall time may justify a finite safety timeout, but omit it from the handoff
 unless it reveals a material feasibility problem.
 
@@ -100,6 +140,10 @@ unless it reveals a material feasibility problem.
   outcomes, and produced paths in the manifest. Do not store a precomputed performance
   baseline.
 - Hash every acceptance script and fixture. Add an integrity check to validation.
+- Separate immutable acceptance inputs from rebuildable outputs. Pin external
+  dependencies only when the verified preparation preserves them; otherwise establish
+  a stable dependency workflow or an appropriate source/build provenance check. Do not
+  simply refresh an unexpected hash or disable integrity to make a failed kit pass.
 - Provide one authoritative integrity path per acceptance attempt. Prefer one composed
   validation command that verifies protected identities and then invokes the oracle;
   do not repeat the same checker in preparation, a separate validation step, and a
@@ -118,6 +162,11 @@ unless it reveals a material feasibility problem.
 - For repair, keep the independent expected semantic result separate from the failing
   reproducer output so a corrected candidate can satisfy the same oracle.
 - Generate the initialization prompt from the frozen manifest and trust evidence.
+- Save the prompt as `eleos-handoff.md` beside `manifest.json`, and add the small
+  Web-import metadata described in [output-template.md](references/output-template.md).
+  The user can then import the kit directory into Eleos Web without copying prompts
+  or re-entering project and workload details. Keep commands, fixtures and oracle
+  evidence in the manifest; never generate a pre-accepted SessionContract.
 - Keep the prompt limited to facts needed to construct the contract. Do not copy probe
   logs or statistics into it.
 - A stable accessible manifest may carry the full argv details. In that case, identify
@@ -126,8 +175,31 @@ unless it reveals a material feasibility problem.
 - Include only evidence-backed outcome constraints and explicitly authorized strategy
   restrictions. Do not promote an investigator's preferred implementation into a
   binding acceptance rule.
-- Mark the result `ready` only after the Baseline Kit passes integrity, the minimal
-  functional probe, positive behavior where applicable, and negative-control checks.
+
+### 7. Prove the Eleos handoff
+
+- Launch the final candidate kit using the actual installed Eleos and the intended
+  project, provider settings, workload, goal, and constraints. Use the real LLM Init,
+  contract submission, automatic preflight, and Agent startup; local script success,
+  a rendered proposal, or contract schema acceptance is insufficient.
+- Require goal-appropriate preflight acceptance and evidence that the Agent consumed
+  that baseline and reached `ready_for_strategy` with no active source transaction.
+  For optimization this means successful measurement and required validation after
+  real preparation, including Eleos's stale-input rebuild check when applicable.
+- Stop at this safe boundary without performing production improvement work. Follow
+  [baseline-design.md](references/baseline-design.md#launch-acceptance) for the supported
+  lifecycle and evidence requirements; do not invent a dry-run CLI flag or bypass
+  execution policy to simulate success.
+- On failure, diagnose the exact phase, fix kit-owned problems within scope, and rerun
+  the real launch with the corrected final kit. Do not keep retrying an unchanged
+  failure, search indefinitely for historical artifacts, weaken the oracle, or change
+  an optimization request into repair. Record an unavailable prerequisite as
+  `needs-baseline-work` when it cannot be resolved within scope.
+- Report `ready` only after controls and the real launch both pass. Save the tested
+  manifest hash, Eleos session ID/archive path, accepted goal, preflight result, and
+  strategy-boundary evidence. Keep this launch report separate from frozen acceptance
+  inputs so recording success does not invalidate the tested kit. Any later acceptance
+  input or command change invalidates the launch evidence and requires rechecking.
 
 ## Authority boundary
 

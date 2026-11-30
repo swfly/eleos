@@ -32,9 +32,17 @@ class BenchmarkGateTests(unittest.TestCase):
         self.assertFalse(result.accepted)
         self.assertIn("does not exceed", result.reason)
 
-    def test_sparse_samples_require_five_percent(self) -> None:
-        self.assertFalse(BenchmarkGate(0.01).compare([1.0], [0.97]).accepted)
+    def test_sparse_samples_use_configured_floor(self) -> None:
+        self.assertFalse(BenchmarkGate(0.01).compare([1.0], [0.995]).accepted)
         self.assertTrue(BenchmarkGate(0.01).compare([1.0], [0.90]).accepted)
+
+    def test_small_stable_improvement_is_accepted_for_progressive_mode(self) -> None:
+        result = BenchmarkGate(0.0).compare(
+            [1.000, 1.001, 0.999],
+            [0.994, 0.995, 0.993],
+        )
+        self.assertTrue(result.accepted)
+        self.assertAlmostEqual(result.relative_improvement, 0.006)
 
     def test_environment_metadata_excludes_secrets(self) -> None:
         with patch.dict(os.environ, {

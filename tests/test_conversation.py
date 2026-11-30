@@ -202,6 +202,20 @@ def test_bounded_api_messages_does_not_mutate_audit_source() -> None:
     assert stats["final_chars"] <= 10_000
 
 
+def test_new_turns_reuse_compacted_provider_prefix() -> None:
+    source = [{"role": "system", "content": "contract"}]
+    for index in range(20):
+        source.append({"role": "assistant", "content": f"{index}: " + "x" * 470})
+    previous, stats = bound_api_messages(source, max_chars=10_000)
+    assert stats["dropped_groups"] > 0
+    for _ in range(2):
+        source.append({"role": "user", "content": "new observation " * 35})
+        current, stats = bound_api_messages(source, max_chars=10_000)
+        assert current == [*previous, source[-1]]
+        assert stats["final_chars"] <= 10_000
+        previous = current
+
+
 def test_large_history_keeps_recent_complete_tool_groups_without_fake_calls() -> None:
     source: list[dict] = [
         {"role": "system", "content": "typed permanent contract"},

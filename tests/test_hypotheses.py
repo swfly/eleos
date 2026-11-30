@@ -11,6 +11,8 @@ from eleos.core.conversation import ToolCall
 from eleos.core.hypotheses import (
     HypothesisLibrary,
     HypothesisRecord,
+    blocker_fingerprint,
+    normalize_blocker_reason,
     compact_attempt_summary,
     direction_fingerprint,
     direction_scope,
@@ -35,6 +37,13 @@ def _record() -> HypothesisRecord:
 
 
 class HypothesisLibraryTests(unittest.TestCase):
+    def test_blocker_identity_ignores_volatile_numbers(self) -> None:
+        first = "CSV producer missing after probe exit 1"
+        second = "CSV producer missing after probe exit 2"
+
+        self.assertEqual(blocker_fingerprint(first), blocker_fingerprint(second))
+        self.assertIn("<number>", normalize_blocker_reason(first))
+
     def test_persists_and_searches_measured_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             library = HypothesisLibrary(Path(directory))
@@ -111,6 +120,21 @@ class HypothesisLibraryTests(unittest.TestCase):
             self.assertEqual(complete[0]["summary"], "attempt summary 1")
             self.assertEqual(complete[-1]["summary"], "attempt summary 21")
 
+    def test_session_records_filters_blocked_hypotheses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            library = HypothesisLibrary(Path(directory))
+            library.save(replace(_record(), status="blocked", blocked_reason="missing CSV"))
+            library.save(replace(
+                _record(),
+                hypothesis_id="session-h0002",
+                sequence=2,
+                status="diagnosed",
+            ))
+
+            blocked = library.session_records("session", status="blocked")
+
+            self.assertEqual([record.hypothesis_id for record in blocked], ["session-h0001"])
+
     def test_fallback_attempt_summary_is_bounded_and_carries_both_sides(self) -> None:
         summary = compact_attempt_summary(
             "Batch expensive translation units - Evidence: compiler trace",
@@ -147,6 +171,7 @@ class HypothesisToolTests(unittest.IsolatedAsyncioTestCase):
                 _record(),
                 status="falsified",
                 description="no measurable improvement",
+                summary="The complete workload showed no measurable improvement.",
             ))
             executor = ToolExecutor(
                 SourceManager(root),
@@ -175,14 +200,19 @@ class HypothesisToolTests(unittest.IsolatedAsyncioTestCase):
                 name="search_hypotheses",
                 arguments={"query": "unity", "status": "falsified"},
             ))
-            self.assertIn("session-h0001", search_result)
+            hit, = json.loads(search_result)
+            self.assertEqual(hit["hypothesis_id"], "session-h0001")
+            self.assertIn("no measurable improvement", hit["summary"])
+            self.assertNotIn("direction", hit)
 
             inspect_result = await executor.execute(ToolCall(
                 id="inspect-history",
                 name="inspect_hypothesis",
                 arguments={"hypothesis_id": "session-h0001"},
             ))
-            self.assertEqual(json.loads(inspect_result)["status"], "falsified")
+            detail = json.loads(inspect_result)
+            self.assertEqual(detail["status"], "falsified")
+            self.assertEqual(detail["direction"], _record().direction)
 
 
 if __name__ == "__main__":

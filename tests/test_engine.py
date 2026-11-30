@@ -34,6 +34,30 @@ from eleos.shell.runner import RunResult
 
 
 class EventBusTests(unittest.IsolatedAsyncioTestCase):
+    async def test_baseline_only_archive_resumes_at_strategy_without_rerunning_workload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = CommandSpec((sys.executable, "-c", "raise SystemExit(1)"))
+            plan = ExecutionPlan(target="fixture", run=command, measurement_plan=MeasurementPlan((command,)))
+            contract = SessionContract(plan=plan, mode=OptimizationMode.RUNTIME, objective="2x speedup")
+            agent = Agent(
+                target="fixture", project_dir=root, objective=contract.objective, model="worker-test",
+                execution_plan=plan, session_contract=contract, benchmark_runs=1,
+                initial_baseline=RunResult(stdout="stable", stderr="", exit_code=0, wall_time_s=2),
+                initial_validation_count=1,
+            )
+            with patch.object(agent, "_run_strategy_cycle", new_callable=AsyncMock) as strategy:
+                await agent.run(pause_after_baseline=True)
+                strategy.assert_not_awaited()
+            self.assertEqual(agent._artifacts.list_sessions(root)[0]["status"], "paused")
+            restored = await EngineSession.from_archive(root, agent.session_id).prepare()
+            self.assertEqual(restored._checker.baseline, "stable")
+            with patch.object(restored, "_observe", new_callable=AsyncMock) as observe:
+                with patch.object(restored, "_run_strategy_cycle", new_callable=AsyncMock) as strategy:
+                    await restored._run_session()
+                strategy.assert_awaited_once()
+                observe.assert_not_awaited()
+
     async def test_engine_restores_explicit_agent_checkpoint_by_session_id(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -645,6 +669,31 @@ class ProjectInventoryTests(unittest.TestCase):
 
 
 class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_cache_always_calls_provider_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="done", tool_calls=None)
+                )],
+                usage=None,
+            )
+            provider = AsyncMock(return_value=response)
+            client = CachedLLMClient(Path(directory), enabled=False)
+            request = {
+                "model": "test",
+                "messages": [{"role": "user", "content": "same"}],
+            }
+            with patch("eleos.llm.client._provider_completion", provider):
+                first = await client.complete(**request)
+                second = await client.complete(**request)
+
+            self.assertFalse(first.cache_hit)
+            self.assertFalse(second.cache_hit)
+            self.assertEqual(provider.await_count, 2)
+            self.assertEqual(client.cache.stats.hits, 0)
+            self.assertEqual(client.cache.stats.misses, 2)
+            self.assertFalse((Path(directory) / ".eleos" / "cache").exists())
+
     async def test_explicit_empty_tools_are_forwarded_to_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             response = SimpleNamespace(

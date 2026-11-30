@@ -451,24 +451,26 @@ def bound_api_messages(
             f"context limit ({base_chars} > {max_chars} characters)"
         )
 
-    retained_reversed: list[list[dict[str, Any]]] = []
-    final_chars = base_chars
-    retained_messages = 0
-    for group in reversed(groups):
-        group_chars = sum(
-            len(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
-            for message in group
-        )
-        # The base always contains the notice, so every appended message adds one
-        # list delimiter in addition to its own serialized size.
-        added_chars = group_chars + len(group)
-        if final_chars + added_chars > max_chars:
-            break
-        retained_reversed.append(group)
-        retained_messages += len(group)
-        final_chars += added_chars
-
-    retained_groups = list(reversed(retained_reversed))
+    # Evict whole groups in chunks. Until the next chunk fills, new turns append
+    # to the same provider prefix instead of invalidating its cache every turn.
+    available = max_chars - base_chars
+    # Each group follows an existing message, so its leading comma replaces
+    # one of the two JSON list brackets.
+    sizes = [rendered_chars(group) - 1 for group in groups]
+    overflow = sum(sizes) - available
+    first = 0
+    if overflow > 0:
+        chunk = max(1, available // 4)
+        discard = ((overflow + chunk - 1) // chunk) * chunk
+        for size in sizes:
+            if discard <= 0:
+                break
+            # Keep the newest complete interaction whenever it fits on its own.
+            if first == len(groups) - 1 and size <= available:
+                break
+            discard -= size
+            first += 1
+    retained_groups = groups[first:]
     bounded = base + [
         message for group in retained_groups for message in group
     ]
@@ -481,7 +483,7 @@ def bound_api_messages(
 
     stats.update({
         "final_chars": actual_chars,
-        "dropped_messages": len(messages) - len(anchors) - retained_messages,
+        "dropped_messages": len(messages) - len(bounded) + 1,
         "dropped_groups": len(groups) - len(retained_groups) + invalid_groups,
     })
     return bounded, stats

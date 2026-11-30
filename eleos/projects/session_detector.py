@@ -26,7 +26,14 @@ from eleos.projects.models import (
 
 
 _SHELL_OPERATORS = {"|", "||", "&&", ";", ">", ">>", "<", "2>", "2>>"}
-_DESTRUCTIVE_PROGRAMS = {"rm", "rmdir", "unlink", "del", "erase"}
+# Keep cleanup under the validated reset_paths boundary.  Include the native
+# PowerShell cmdlet explicitly: ``Remove-Item`` otherwise looks like an
+# ordinary ``powershell -Command`` to the argv safety check and can delete an
+# existing build tree during Init probing.
+_DESTRUCTIVE_PROGRAMS = {
+    "rm", "rmdir", "unlink", "del", "erase", "remove-item",
+    "remove-itemproperty", "clear-item", "clear-content",
+}
 
 _COMMAND_FIELDS = {"argv", "cwd", "env", "timeout_s", "label", "stdin"}
 _ASSERTION_FIELDS = {

@@ -63,7 +63,7 @@ class EleosApp(App):
         cache_enabled: bool = True,
         plan_overrides: PlanOverrides | None = None,
         benchmark_runs: int = 0,
-        minimum_improvement: float = 0.01,
+        minimum_improvement: float = 0.0,
         trial_timeout_s: float = 0.0,
         optimization_mode: OptimizationMode | None = None,
         constraints: tuple[str, ...] = (),

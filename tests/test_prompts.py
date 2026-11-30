@@ -44,6 +44,10 @@ class StrategizePromptTests(unittest.TestCase):
         self.assertIn("status: diagnosed", normalized)
         self.assertIn("Candidate source changes require run_target", normalized)
         self.assertIn("Do not benchmark an unchanged tree", normalized)
+        self.assertIn(
+            "coordinated producer, transport, scheduler, and consumer changes",
+            normalized,
+        )
         self.assertIn("It ends this branch, not the session", normalized)
         self.assertIn("Only strategy may declare the whole objective BLOCKED", normalized)
 
@@ -84,10 +88,12 @@ class StrategizePromptTests(unittest.TestCase):
         prompt = build_system_prompt(
             optimization_mode="build",
             measurement_repeat=2,
+            minimum_improvement=0.01,
         )
 
         normalized = re.sub(r"\s+", " ", prompt)
         self.assertIn("measurement repeat is `2`", prompt)
+        self.assertIn("configured minimum improvement of 1.00%", normalized)
         self.assertIn("Never request", prompt)
         self.assertIn("Performance Preservation", prompt)
         self.assertIn("without regressing", normalized)
@@ -196,7 +202,13 @@ class StrategizePromptTests(unittest.TestCase):
         self.assertIn("Diagnosed outcomes are durable decision evidence", normalized)
         self.assertIn("Do not repeat a search, file read, diagnostic, or benchmark", normalized)
         self.assertIn("Keep mechanisms diverse", normalized)
-        self.assertIn("change the mechanism level", normalized)
+        self.assertIn("change the mechanism level", normalized.lower())
+        self.assertIn("scope proportional to the remaining gap", normalized)
+        self.assertIn("After repeated low-impact local directions", prompt)
+        self.assertIn("high-leverage mechanism", normalized)
+        self.assertIn("scope rationale", normalized)
+        self.assertIn("Scope: local|subsystem|end-to-end", prompt)
+        self.assertIn("several ownership boundaries", normalized)
         self.assertIn("Do not force an edit", normalized)
 
 

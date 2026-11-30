@@ -76,6 +76,19 @@ class SessionDetectorTests(unittest.TestCase):
         )
         self.assertIn("prerequisite repair must be completed in a separate session", normalized)
 
+    def test_contract_commands_reject_powershell_destructive_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "workflow.plan").write_text("target app\n", encoding="utf-8")
+            payload = detector_payload()
+            payload["measurement"]["prepare_commands"] = [command(
+                "powershell", "-NoProfile", "-Command",
+                "Remove-Item -LiteralPath 'cmake-build-relwithdebinfo' -Recurse -Force",
+                label="clean build",
+            )]
+            with self.assertRaisesRegex(ValueError, "destructive shell cleanup"):
+                SessionDetector.from_dict(root, payload)
+
     def test_setup_prompt_defines_repair_completion_assertion_lifecycle(self) -> None:
         normalized = " ".join(SETUP_SYSTEM_PROMPT.split())
 

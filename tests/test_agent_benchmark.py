@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, Mock
 
 from eleos.core.agent import Agent
 from eleos.core.benchmark import BenchmarkGate
-from eleos.core.conversation import Conversation
+from eleos.core.conversation import Conversation, ToolCall
+from eleos.core.session_artifacts import SessionArtifacts
+from eleos.core.tools import ToolExecutor
 from eleos.core.source_manager import SourceManager
 from eleos.messages import OptimizationState
 from eleos.projects import (
@@ -25,7 +27,7 @@ from eleos.projects import (
 from eleos.shell.runner import RunResult
 
 
-class _StateTimingExecutor:
+class _StateTimingExecutor(ToolExecutor):
     def __init__(
         self,
         source: Path,
@@ -41,13 +43,16 @@ class _StateTimingExecutor:
         self._last_run_result: RunResult | None = None
         self._last_run_valid: bool | None = None
         self._run_target_called = False
+        self._measurement_repeat = 1
+        self._run_sequence = 0
+        self._record_measurement = None
 
     def _invalidate_verification(self) -> None:
         self._run_target_called = False
         self._last_run_valid = None
         self._last_run_result = None
 
-    async def _run_target(self, repeat: int = 1) -> str:
+    async def _verify_target(self, repeat: int, observation: dict) -> str:
         state = self.source.read_text(encoding="utf-8").strip()
         variant = "reference" if state == "old" else "candidate"
         self.states.append(state)
@@ -76,6 +81,63 @@ class _StateTimingExecutor:
 
 
 class AgentBenchmarkProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inspect_keeps_every_run_after_a_below_threshold_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "work.py"
+            source.write_text("old", encoding="utf-8")
+            command = CommandSpec(argv=("measure",), label="measure")
+            agent = Agent(
+                target="work.py", objective="2x speedup", project_dir=root,
+                execution_plan=ExecutionPlan(
+                    target="work.py", run=command,
+                    measurement_plan=MeasurementPlan(timed_commands=(command,)),
+                    validation_plan=ValidationPlan(steps=(ValidationStep(
+                        command=command, purpose="check output",
+                    ),)),
+                ),
+            )
+            agent._checker.set_baseline("ok")
+            agent._state.best_time_s = 333.56
+            agent._state.accepted_changes = 3
+            agent._best_samples = [333.56]
+            agent._runtime.run = AsyncMock(side_effect=[
+                RunResult("wrong", "", 0, 300.0),
+                RunResult("ok", "", 0, 332.132916),
+            ])
+            agent._runtime.run_tests = AsyncMock(return_value=[
+                (command, RunResult("", "", 0, 0.1)),
+            ])
+            direction = "test the staged predicate"
+            hypothesis_id, sequence = agent._register_hypothesis(direction)
+            inspect = ToolCall("inspect", "inspect_hypothesis", {"hypothesis_id": hypothesis_id})
+            agent._observe_lifecycle = AsyncMock()
+
+            async def exercise_branch(*_args):
+                self.assertEqual(agent._source_manager.apply_edit("work.py", "old", "new"), "OK")
+                for i in range(2):
+                    await agent._executor.execute(ToolCall(str(i), "run_target", {}))
+                details = json.loads(await agent._executor.execute(inspect))
+                self.assertEqual(len(details["measurements"]), 2)
+                return "RESULT:\nstatus: falsified\ndescription: gain below 1%"
+
+            agent._tool_loop = exercise_branch
+            result = await agent._run_branch(direction, sequence)
+            agent._finish_hypothesis(hypothesis_id, result)
+            details = json.loads(await agent._executor.execute(inspect))
+            failed, passed = details["measurements"]
+            self.assertFalse(failed["valid"])
+            self.assertFalse(failed["stdout_matches_baseline"])
+            self.assertTrue(passed["valid"])
+            self.assertTrue(passed["tests_passed"])
+            self.assertEqual(passed["samples"], [332.132916])
+            self.assertEqual(passed["reference_version"], 3)
+            self.assertEqual(passed["reference_samples"], [333.56])
+            self.assertEqual(details["status"], "falsified")
+            self.assertEqual(details["description"], "gain below 1%")
+            self.assertEqual(agent._runtime.run.await_count, 2)
+            self.assertEqual(source.read_text(encoding="utf-8"), "old")
+
     def test_long_measurement_defaults_to_one_sample(self) -> None:
         agent = object.__new__(Agent)
         agent._config = SimpleNamespace(benchmark_runs=0)
@@ -189,16 +251,10 @@ class AgentBenchmarkProtocolTests(unittest.IsolatedAsyncioTestCase):
             source.write_text("new\n", encoding="utf-8")
             manager = SourceManager(root)
             executor = _StateTimingExecutor(source, [600.0], [480.0])
-            executor._last_run_result = RunResult(
-                stdout="ok",
-                stderr="",
-                exit_code=0,
-                wall_time_s=480.0,
-            )
-            executor._last_run_valid = True
             agent = self._agent(root, executor, manager)
             agent._state.best_time_s = 600.0
             agent._best_samples = [600.0]
+            await executor._run_target()
 
             measurement = await agent._measure_candidate_against_reference("test")
 
@@ -206,7 +262,8 @@ class AgentBenchmarkProtocolTests(unittest.IsolatedAsyncioTestCase):
             assert measurement is not None
             self.assertTrue(measurement.comparison.accepted)
             self.assertEqual(measurement.comparison.candidate_median_s, 480.0)
-            self.assertEqual(executor.states, [])
+            self.assertEqual(executor.states, ["new"])
+            self.assertEqual(len(agent._benchmark_observations), 1)
 
     def _agent(
         self,
@@ -222,11 +279,15 @@ class AgentBenchmarkProtocolTests(unittest.IsolatedAsyncioTestCase):
         agent._source_manager = manager
         agent._executor = executor
         agent._benchmark_observations = []
-        agent._benchmark_observations_path = root / ".eleos" / "benchmark.jsonl"
-        agent._benchmark_observations_path.parent.mkdir(parents=True)
-        agent._benchmark_observations_path.write_text("", encoding="utf-8")
+        agent._artifacts = SessionArtifacts(root, {})
+        agent._benchmark_observations_path = agent._artifacts.ensure_stream(
+            "benchmark-observations.jsonl"
+        )
         agent._log = _async_noop
         agent._log_tool_call = _async_noop
+        agent._hypothesis_sequence = 1
+        agent._measurement_context = "hypothesis 1"
+        executor._record_measurement = agent._record_target_measurement
         return agent
 
     async def test_fresh_reference_rejects_stale_baseline_false_positive(self) -> None:
@@ -299,6 +360,46 @@ class AgentBenchmarkProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await agent._measure_candidate_against_reference("test"))
             self.assertEqual(executor.states, ["old", "new"])
             self.assertEqual(source.read_text(encoding="utf-8"), "new\n")
+            manager.end_branch()
+            self.assertEqual(source.read_text(encoding="utf-8"), "old\n")
+
+    async def test_branch_closed_after_a_valid_probe_skips_acceptance_measurement(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "main.py"
+            source.write_text("old\n", encoding="utf-8")
+            manager = SourceManager(root)
+            manager.begin_branch("diagnostic_change")
+            executor = _StateTimingExecutor(
+                source,
+                reference_samples=[1.0] * 5,
+                candidate_samples=[0.8] * 5,
+            )
+            agent = self._agent(root, executor, manager)
+            agent._trunk = Conversation()
+            agent._update_state = _async_noop
+            agent._measurement_repeat = 5
+            agent._measure_candidate_against_reference = AsyncMock()
+
+            async def diagnostic_tool_loop(*_args, **_kwargs):
+                self.assertEqual(
+                    manager.apply_edit("main.py", "old", "new"), "OK"
+                )
+                await executor._run_target(repeat=5)
+                return (
+                    "RESULT:\nstatus: diagnosed\n"
+                    "description: controlled change localizes the cost"
+                )
+
+            agent._tool_loop = diagnostic_tool_loop
+            result = await agent._run_active_branch("Kind: diagnose | isolate cost", 1)
+            self.assertEqual(result.outcome, "diagnosed")
+            self.assertFalse(result.success)
+            self.assertIsNone(result.time_s)
+            self.assertIsNone(result.artifact)
+            agent._measure_candidate_against_reference.assert_not_awaited()
             manager.end_branch()
             self.assertEqual(source.read_text(encoding="utf-8"), "old\n")
 

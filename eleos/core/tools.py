@@ -8,15 +8,17 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from eleos.core.candidates import CandidateArtifact
 from eleos.core.conversation import ToolCall
 from eleos.core.diagnostics import DiagnosticToolbox
-from eleos.core.hypotheses import HypothesisLibrary
+from eleos.core.hypotheses import HypothesisLibrary, compact_attempt_summary, direction_scope
 from eleos.core.session_artifacts import (
     SessionArtifacts,
     credential_like_env_values,
@@ -390,11 +392,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "search_hypotheses",
             "description": (
-                "Search the project hypothesis library before proposing the next "
-                "hypothesis. Returns accepted, falsified, diagnosed, inconclusive, "
-                "blocked, and active experiments "
-                "with their measured outcomes. Use a short mechanism or area query, or "
-                "an empty query for recent records."
+                "Find prior experiments when the supplied history leaves an open question. "
+                "Returns scopes, outcome summaries and timings. Use inspect_hypothesis "
+                "for a selected experiment's complete direction and evidence."
             ),
             "parameters": {
                 "type": "object",
@@ -755,12 +755,15 @@ class ToolExecutor:
         checker: Checker,
         hypothesis_library: HypothesisLibrary | None = None,
         session_artifacts: SessionArtifacts | None = None,
+        record_measurement: Callable[[dict], None] | None = None,
     ) -> None:
         self._sm = source_manager
         self._runtime = runtime
         self._checker = checker
         self._hypothesis_library = hypothesis_library
         self._session_artifacts = session_artifacts
+        self._record_measurement = record_measurement
+        self._last_observation: dict | None = None
         self._run_target_called = False
         self._last_run_valid: bool | None = None
         self._last_run_result: RunResult | None = None
@@ -831,6 +834,7 @@ class ToolExecutor:
         self._run_target_called = False
         self._last_run_valid = None
         self._last_run_result = None
+        self._last_observation = None
         self._invalidate_discovery_cache()
 
     def _track_dynamic_input(self, path: str) -> None:
@@ -900,16 +904,18 @@ class ToolExecutor:
                 summaries = [{
                     "hypothesis_id": record.hypothesis_id,
                     "status": record.status,
-                    "direction": record.direction,
-                    "scope": record.scope,
-                    "direction_fingerprint": record.direction_fingerprint,
-                    "description": record.description,
+                    "scope": record.scope or direction_scope(record.direction),
+                    "summary": record.summary or compact_attempt_summary(
+                        record.direction, record.description
+                    ),
+                    "blocked_reason": record.blocked_reason,
+                    "blocker_fingerprint": record.blocker_fingerprint,
                     "candidate_time_s": record.candidate_time_s,
                     "speedup": record.speedup,
                     "session_id": record.session_id,
                     "sequence": record.sequence,
                 } for record in records]
-                return json.dumps(summaries, indent=2, ensure_ascii=False)
+                return json.dumps(summaries, ensure_ascii=False, separators=(",", ":"))
 
             elif name == "inspect_hypothesis":
                 if self._hypothesis_library is None:
@@ -926,7 +932,9 @@ class ToolExecutor:
                         f"Unknown hypothesis ID '{args['hypothesis_id']}'.",
                         "use search_hypotheses to find a valid ID",
                     )
-                return json.dumps(record.as_dict(), indent=2, ensure_ascii=False)
+                details = record.as_dict()
+                details["measurements"] = self._hypothesis_library.measurements(record)
+                return json.dumps(details, indent=2, ensure_ascii=False)
 
             elif name == "edit_file":
                 result = self._sm.apply_edit(
@@ -1145,12 +1153,52 @@ class ToolExecutor:
             json.dumps(output, indent=2, ensure_ascii=False), sensitive_values
         )
 
-    async def _run_target(self, repeat: int | None = None) -> str:
+    async def _run_target(
+        self, repeat: int | None = None, *, variant: str = "candidate"
+    ) -> str:
         """Run the target and return structured result."""
         self._run_target_called = True
         self._last_run_valid = None
+        self._last_run_result = None
+        self._last_observation = None
         self._run_sequence += 1
         effective_repeat = self._measurement_repeat if repeat is None else max(1, repeat)
+        observation: dict[str, Any] = {
+            "variant": variant, "repeat": effective_repeat, "error": None,
+        }
+        try:
+            output = await self._verify_target(effective_repeat, observation)
+        except asyncio.CancelledError:
+            observation["error"] = "run_target cancelled"
+            self._last_run_valid = False
+            raise
+        except Exception as error:
+            observation["error"] = redact_sensitive_text(str(error))
+            self._last_run_valid = False
+            raise
+        finally:
+            result = self._last_run_result
+            samples = []
+            external_samples = []
+            if result is not None:
+                samples = list(result.all_times or [result.wall_time_s])
+                external_samples = list(result.all_external_wall_times)
+                if not external_samples and result.external_wall_time_s is not None:
+                    external_samples.append(result.external_wall_time_s)
+            observation.update({
+                "valid": self._last_run_valid is True,
+                "samples": samples,
+                "external_wall_time_samples": external_samples,
+                "exit_code": result.exit_code if result else None,
+                "timed_out": result.timed_out if result else None,
+                "failure_phase": result.failure_phase if result else None,
+            })
+            self._last_observation = observation
+            if self._record_measurement is not None:
+                self._record_measurement(observation)
+        return output
+
+    async def _verify_target(self, effective_repeat: int, observation: dict) -> str:
         result = await self._runtime.run(repeat=effective_repeat)
         self._last_run_result = result
 
@@ -1158,7 +1206,7 @@ class ToolExecutor:
         stdout_diff: str | None = None
         if self._checker.has_baseline:
             verify = self._checker.verify(result.stdout)
-            stdout_matches = verify.correct
+            stdout_matches = result.stdout == self._checker.baseline and verify.correct
             stdout_diff = verify.diff
 
         stdout_preview, stderr_preview = _diagnostic_previews(
@@ -1182,9 +1230,15 @@ class ToolExecutor:
 
         tests_passed: bool | None = None
         test_details: list[dict[str, Any]] = []
-        validation_steps = self._runtime.plan.validation_plan.steps
+        declared_validation_steps = self._runtime.plan.validation_plan.steps
+        validation_steps = tuple(
+            step for step in declared_validation_steps if step.required
+        )
         if result.exit_code == 0 and stdout_matches is not False and validation_steps:
-            test_results = await self._runtime.run_tests()
+            # Required checks protect candidate acceptance. Optional checks are
+            # intentionally left for preflight or explicit diagnostic runs so a
+            # broad suite cannot multiply the cost of every hypothesis.
+            test_results = await self._runtime.run_tests(required_only=True)
             tests_passed = all(
                 (not step.required)
                 or (test.exit_code == 0 and not test.timed_out)
@@ -1201,6 +1255,13 @@ class ToolExecutor:
                 })
             output["tests_passed"] = tests_passed
             output["tests"] = test_details
+        optional_steps = [
+            step.command.label
+            for step in declared_validation_steps
+            if not step.required
+        ]
+        if optional_steps:
+            output["optional_tests_skipped"] = optional_steps
 
         self._last_run_valid = (
             result.exit_code == 0
@@ -1210,6 +1271,12 @@ class ToolExecutor:
             and not result.timed_out
         )
         output["verification_passed"] = self._last_run_valid
+        observation.update({
+            "stdout_matches_baseline": stdout_matches,
+            "outputs_consistent": result.outputs_consistent,
+            "tests_passed": tests_passed,
+            "completed_runs": result.completed_runs,
+        })
         output["measurement_usable"] = self._last_run_valid
         full_output: dict[str, str] = {}
         if self._session_artifacts is not None:

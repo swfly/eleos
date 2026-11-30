@@ -93,6 +93,32 @@ def main() -> None:
         help="Run without TUI — prints agent output to stdout (useful for testing/CI)",
     )
     parser.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="In a fresh headless session, save the initialized baseline and exit before strategy; continue with --resume SESSION_ID",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Run the local browser console instead of the Textual TUI",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Use the legacy Textual interface instead of the default Web console",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Web console bind address (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Web console port (default: 8765)",
+    )
+    parser.add_argument(
         "--target",
         help=(
             "Optional target/workflow hint for init; inferred from the objective and "
@@ -256,16 +282,51 @@ def main() -> None:
     parser.add_argument(
         "--min-improvement-percent",
         type=float,
-        default=1.0,
-        help="Minimum relative speed improvement to accept (default: 1%%)",
+        default=0.0,
+        help="Minimum relative speed improvement to accept (default: 0%%; noise is checked from repeated samples)",
     )
 
     args = parser.parse_args()
+    if args.baseline_only and (not args.headless or args.resume or args.web or args.tui):
+        parser.error("--baseline-only requires a new --headless session")
+    if args.web and args.tui:
+        parser.error("--web and --tui are mutually exclusive")
+    utility_requested = bool(
+        args.list_sessions
+        or args.inspect
+        or args.cache_status
+        or args.clear_cache is not None
+        or args.prune_cache
+        or args.restore_status
+        or args.recover_restores
+    )
+    if not args.headless and not args.tui and not utility_requested:
+        args.web = True
 
     project_dir = Path(args.project_dir).resolve()
     if not project_dir.is_dir():
         print(f"Error: {project_dir} is not a directory", file=sys.stderr)
         sys.exit(1)
+
+    if args.web:
+        from eleos.web import serve
+
+        serve(
+            project_dir,
+            host=args.host,
+            port=args.port,
+            defaults={
+                "model": args.model,
+                "observer_model": args.observer_model,
+                "reasoning_effort": args.reasoning_effort,
+                "target": args.target,
+                "workload": args.workload,
+                "objective": args.objective,
+                "mode": args.mode,
+                "resume": args.resume,
+            },
+        )
+        return
 
     if args.list_sessions:
         from eleos.core.session_artifacts import SessionArtifacts
@@ -398,6 +459,7 @@ def main() -> None:
                 optimization_mode=requested_mode,
                 constraints=constraints,
                 initial_context=initial_context,
+                baseline_only=args.baseline_only,
             ))
         except KeyboardInterrupt:
             print("\nInterrupted.", file=sys.stderr)
@@ -438,11 +500,12 @@ async def _run_headless(
     cache_enabled: bool = True,
     plan_overrides=None,
     benchmark_runs: int = 0,
-    minimum_improvement: float = 0.01,
+    minimum_improvement: float = 0.0,
     trial_timeout_s: float = 0.0,
     optimization_mode=None,
     constraints: tuple[str, ...] = (),
     initial_context: tuple[str, ...] = (),
+    baseline_only: bool = False,
 ) -> None:
     """Run the agent without TUI — log everything to stdout."""
     from eleos.engine.events import EventKind
@@ -668,7 +731,12 @@ async def _run_headless(
     event_task = asyncio.create_task(drain_events())
 
     try:
-        await engine.run()
+        if baseline_only:
+            agent = await engine.prepare()
+            await agent.run(pause_after_baseline=True)
+            print(f"   resume this baseline with --resume {agent.session_id}", flush=True)
+        else:
+            await engine.run()
     except KeyboardInterrupt:
         print("\nInterrupted.")
     except Exception as e:

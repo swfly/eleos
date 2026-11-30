@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 from eleos.core.agent import Agent, BranchResult, _bounded_recent_context
 from eleos.core.candidates import CandidateStore
 from eleos.core.conversation import Conversation
+from eleos.core.hypotheses import HypothesisRecord
 from eleos.core.session_artifacts import SessionArtifacts
 from eleos.core.source_manager import SourceManager
 from eleos.core.user_input import UserInputMailbox
@@ -111,13 +112,16 @@ class _BranchSummaryLLM:
 
 
 class _DiagnosticSummaryLLM:
-    def __init__(self) -> None:
+    def __init__(self, status: str = "diagnosed") -> None:
         self.requests: list[dict] = []
+        self.status = status
 
     async def complete(self, **kwargs):
         self.requests.append(kwargs)
+        if len(self.requests) > 1:
+            raise AssertionError("branch should have closed without another request")
         return CompletionResult(content=(
-            "RESULT:\nstatus: diagnosed\n"
+            f"RESULT:\nstatus: {self.status}\n"
             "description: traversal accounts for 8% of the measured region, "
             "so eliminating half cannot reach the objective"
         ))
@@ -226,6 +230,37 @@ async def _noop(*_args, **_kwargs):
 
 
 class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
+    def test_repeated_blocker_is_detected_but_explicit_changed_condition_is_allowed(self) -> None:
+        agent = object.__new__(Agent)
+        agent._artifacts = SimpleNamespace(session_id="session")
+        agent._hypothesis_library = SimpleNamespace(
+            session_records=lambda _session_id, status=None: [HypothesisRecord(
+                hypothesis_id="session-h0001",
+                session_id="session",
+                sequence=1,
+                target="app",
+                optimization_mode="runtime",
+                objective="faster",
+                direction="inspect scheduler stats CSV producer",
+                status="blocked",
+                description="the prepared workload did not reach the instrumented path",
+                blocked_reason="the prepared workload did not reach the instrumented path",
+            )]
+        )
+
+        repeated = Agent._repeated_blocker_for_direction(
+            agent,
+            "inspect scheduler stats CSV output path",
+        )
+
+        self.assertIsNotNone(repeated)
+        self.assertFalse(Agent._declares_new_blocker_evidence(
+            "inspect scheduler stats CSV output path"
+        ))
+        self.assertTrue(Agent._declares_new_blocker_evidence(
+            "inspect scheduler stats CSV output path - New evidence: producer exists"
+        ))
+
     async def test_strategize_includes_every_direction_summary_beyond_recent_window(
         self,
     ) -> None:
@@ -1128,13 +1163,12 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
             "budget", str(agent._llm.requests[1]["messages"]).lower()
         )
 
-    async def test_branch_accepts_diagnostic_result_without_candidate_run(self) -> None:
+    async def test_edited_branch_can_close_without_candidate_run(self) -> None:
         agent = object.__new__(Agent)
         agent._optimization_mode = OptimizationMode.BUILD
         agent._llm_request_sequence = 0
         agent._state = OptimizationState()
         agent._config = SimpleNamespace(model="test", temperature=0.0)
-        agent._llm = _DiagnosticSummaryLLM()
         agent._executor = _NoRunExecutor()
         agent._source_manager = SimpleNamespace(
             has_branch_changes=lambda: True,
@@ -1145,10 +1179,15 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
         agent._log_tool_call = _noop
         agent._log_transcript = lambda *_args, **_kwargs: None
 
-        response = await Agent._tool_loop(agent, Conversation(), "branch")
-
-        self.assertIn("status: diagnosed", response or "")
-        self.assertEqual(len(agent._llm.requests), 1)
+        # Temporary profiler scripts count as branch edits. Requiring run_target
+        # after an unavailable profiler would measure the unchanged program.
+        for status in ("diagnosed", "blocked", "falsified"):
+            with self.subTest(status=status):
+                agent._llm = _DiagnosticSummaryLLM(status)
+                response = await Agent._tool_loop(agent, Conversation(), "branch")
+                self.assertIn(f"status: {status}", response or "")
+                self.assertEqual(len(agent._llm.requests), 1)
+        self.assertEqual(agent._executor.run_count, 0)
 
     async def test_invalid_measurement_gets_explicit_fix_instruction(self) -> None:
         agent = object.__new__(Agent)

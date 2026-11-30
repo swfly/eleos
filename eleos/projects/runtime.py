@@ -118,9 +118,18 @@ class ProjectRuntime:
             diagnostic="\n".join(output)[-12000:],
         ), False
 
-    async def run_tests(self) -> list[tuple[CommandSpec, RunResult]]:
+    async def run_tests(
+        self, *, required_only: bool = False
+    ) -> list[tuple[CommandSpec, RunResult]]:
+        """Run declared validation, optionally limiting it to acceptance checks.
+
+        Optional steps are useful for baseline diagnostics and explicit recovery,
+        but they should not add their cost to every candidate measurement.
+        """
         results: list[tuple[CommandSpec, RunResult]] = []
         for step in self.plan.validation_plan.steps:
+            if required_only and not step.required:
+                continue
             result = await self.runner.run(self._trial_run_config(step.command))
             result = self._apply_assertions(step, result)
             results.append((step.command, result))

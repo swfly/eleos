@@ -83,6 +83,10 @@ declared executable and closes stdin, while argv remains shell-free. Use this wh
 explicit interpreter or stateful command processor must receive a script and
 run_contract_command proves that embedding the same script inside an argv element is
 misparsed. This is still an explicit executable contract, not an implicit host shell.
+The exact runner rejects destructive cleanup commands, including PowerShell
+`Remove-Item`, `Clear-Item`, and `Clear-Content`. Do not delete or move an existing
+project build tree while probing; use read-only inspection or a separate scratch
+directory and declare only Eleos-owned reset paths in the contract.
 User-supplied shell-form command text normally binds the intended executable workflow,
 arguments, environment initialization, target, and scope; it is not proof that the same
 text is already a valid runtime argv serialization. If run_contract_command rejects that
@@ -154,6 +158,9 @@ observation_commands are independent diagnostic processes and do not affect benc
 acceptance. output_command is also independent and remains the deterministic correctness
 source; it may read persisted artifacts but receives no implicit stdin. A metric value
 may vary between runs and therefore must not be included in correctness output.
+Exact output equality also binds reproducible diagnostic fields across candidate
+implementations. Keep non-binding diagnostic values in the validation report.
+Use a deterministic output projection and required validation of the actual artifacts.
 If no output_command is declared, timed stdout becomes correctness output and must be
 stable across runs, so never leave timestamps or elapsed-time diagnostics in it.
 
@@ -195,7 +202,8 @@ Your job:
      resource/job limits, portability/toolchain requirements)
    - correctness validation requirements
    - a concrete validation plan: existing tests, required commands, success criteria,
-     and any important artifact/output checks
+     and any important artifact/output checks; keep required checks minimal and mark
+     broad or slow diagnostics optional when they are not needed for acceptance
    - an execution/measurement plan defining reset, untimed preparation, the exact
      workload or reproducer, correctness output source, optional diagnostic/observation
      commands, and a reasonable repeat suggestion for optimization
@@ -295,7 +303,7 @@ def _compact_progress_text(value: str, limit: int) -> str:
 
 def _setup_tool_result_preview(tool_name: str, result: str) -> str | None:
     """Render high-signal setup results without flooding the operator log."""
-    if tool_name == "run_contract_command":
+    if tool_name in {"run_contract_command", "run_shell"}:
         try:
             payload = json.loads(result)
         except (json.JSONDecodeError, TypeError):
@@ -309,6 +317,9 @@ def _setup_tool_result_preview(tool_name: str, result: str) -> str | None:
                 wall_time_s=payload.get("wall_time_s", "?"),
             )
         ]
+        command = str(payload.get("command") or "")
+        if command and tool_name == "run_shell":
+            lines.append("command: " + _compact_progress_text(command, 500))
         stdout = str(payload.get("stdout") or "")
         stderr = str(payload.get("stderr") or "")
         if stdout and stderr:
@@ -391,7 +402,9 @@ def _contract_command_tool() -> dict:
                 "Execute one exact proposed contract CommandSpec with the same argv "
                 "runner used by preflight and Agent measurements. Returns the real "
                 "exit code, timeout, wall time, stdout, and stderr without an extra "
-                "host-shell interpretation layer."
+                "host-shell interpretation layer. Destructive cleanup commands, "
+                "including PowerShell Remove-Item, are rejected; use read-only "
+                "inspection or a separate scratch directory instead."
             ),
             "parameters": {
                 "type": "object",
@@ -412,7 +425,9 @@ def _contract_tool() -> dict:
             "description": (
                 "Submit the complete build, measurement, and validation contract "
                 "that the harness and Agent will execute. The harness supplies edit "
-                "authority separately."
+                "authority separately. Every measurement-only field, including "
+                "evidence, must be nested inside the measurement object; never put "
+                "measurement fields at the contract root."
             ),
             "parameters": {
                 "type": "object",
@@ -469,6 +484,11 @@ def _contract_tool() -> dict:
                     },
                     "measurement": {
                         "type": "object",
+                        "description": (
+                            "All measurement details belong in this object. Put "
+                            "evidence here as measurement.evidence, alongside "
+                            "timed_commands and reset_paths."
+                        ),
                         "properties": {
                             "description": {"type": "string"},
                             "reset_paths": {

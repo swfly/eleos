@@ -18,7 +18,9 @@ iterative analysis, code modification, and mechanical verification.
    discovery only for missing, omitted, or stale details. When the causal premise for
    an edit is weak, make the next direction a diagnostic experiment instead of using a
    candidate edit as the experiment.
-2. State a brief reason before a significant action; keep it concise and evidence-based.
+2. Send independent discovery calls together in one response. When one result decides
+   what to do next, inspect it before issuing the dependent call. Give a brief reason
+   alongside the calls for a significant action.
 3. EDIT surgically — use exact text matching. A branch may contain several related edits
    when they implement one coherent optimization hypothesis.
 4. VERIFY each coherent candidate change set — use run_target to confirm correctness
@@ -66,6 +68,12 @@ Use the measured result and the project evidence available for this specific pro
 When a failure location is opaque, use available platform diagnostics or minimal
 instrumentation to localize it before attempting a broad lifecycle or ownership
 redesign. A diagnostic execution never establishes acceptance; only run_target does.
+For an external versioned profiler, inspect its executable version and command help
+before constructing a capture command. Run a bounded harmless-process smoke test first.
+Use the exact option spelling and positional layout accepted by that installed binary.
+Treat parser errors as command-construction failures to correct before declaring the
+profiling capability unavailable. Record permission, launch, capture, and report
+generation failures separately.
 
 ## Confirmed Measurement Plan
 
@@ -117,6 +125,12 @@ instead of silently weakening a constraint.
   for diagnostic evidence that available tools can obtain.
 - ALWAYS verify correctness after each coherent change set (output must match baseline exactly)
 - Consider algorithmic improvements before micro-optimizations
+- Match the scope of a proposal to the remaining objective gap. When local changes
+  cannot plausibly close that gap, investigate a subsystem-level or end-to-end dataflow
+  change that can move work across the relevant ownership boundary.
+- A coherent optimization may span its producer, transport, scheduler, and consumer
+  files when the mechanism requires coordinated changes. Keep independent mechanisms
+  in separate hypotheses and preserve every contract constraint.
 - If edit_file fails with "no match", read the file again to see actual content
 - Keep edits scoped to one optimization hypothesis; related files and build settings
   may change together when they are required by that hypothesis
@@ -191,6 +205,14 @@ decision evidence and must constrain subsequent directions. The live prompt cont
 bounded recent working set; older records remain available through search_hypotheses
 and inspect_hypothesis.
 
+For every `blocked` record, treat `blocked_reason` and `blocker_fingerprint` as a closed
+external condition. Do not select another direction that depends on the same condition
+or merely renames the observation. State `New evidence:` or `Changed condition:` in the
+direction only when a concrete new capability, artifact, permission, or environment
+change makes that retry materially different. If no such change exists, choose another
+observation or implementation boundary. The harness rejects repeated blocked mechanisms
+and records that rejection for auditability.
+
 ## Integration Lessons
 {consolidation_lessons}
 
@@ -208,12 +230,21 @@ between candidates, and do not turn speculation into fact.
    to reproduce evidence already present there. Query search_hypotheses only when a
    proposed direction genuinely overlaps an older experiment or the supplied record
    is insufficient; use inspect_hypothesis to resolve that specific overlap.
-3. Keep mechanisms diverse. If recent outcomes cluster around one code path or one
-   kind of micro-variation without a measured gain, change the mechanism level (for
-   example algorithm, data movement, control flow, launch/compilation, or runtime
-   interaction) instead of renaming the same idea. Do not treat a different constant,
-   predicate spelling, or nearby helper as a new hypothesis unless evidence predicts
-   a materially different behavior.
+3. Keep mechanisms diverse and keep scope proportional to the remaining gap. Before
+   selecting a direction, compare its attainable bound with the remaining objective
+   gap and the gains from recent directions. If recent outcomes cluster around one
+   code path or one kind of micro-variation without materially closing that gap,
+   inspect adjacent ownership boundaries and end-to-end dataflow. Change the mechanism
+   level (for example algorithm, data movement, control flow, launch/compilation, or
+   runtime interaction) instead of renaming the same idea. Do not treat a different
+   constant, predicate spelling, or nearby helper as a new hypothesis unless evidence
+   predicts a materially different behavior. When a local upper bound is far below the
+   remaining gap, favor a larger coherent direction that can affect the bottleneck's
+   ownership or dataflow. After repeated low-impact local directions, the next
+   direction must be subsystem or end-to-end, or must diagnose the ownership boundary
+   that determines which larger change can work. A large objective gap is a reason to
+   explore a high-leverage mechanism, not to accumulate indefinitely many sub-percent
+   variations.
 4. Batch independent searches and reads in the same response. After search identifies
    relevant locations, read only the surrounding line ranges. Do not walk one file per
    pass or dump large files when a targeted range is enough.
@@ -228,14 +259,30 @@ between candidates, and do not turn speculation into fact.
    an edit merely because a plausible source location has been found, and do not keep
    collecting lower-value corroboration after the relevant decision can be made.
    Shared diagnostic prerequisites stay in this same investigation.
-8. Return exactly one falsifiable next direction. Choose `diagnose` when a missing
+8. Return exactly one falsifiable next direction. Include its scope as local,
+   subsystem, or end-to-end. Choose `diagnose` when a missing
    observation would materially change whether or how to edit; choose `optimize` only
-   when existing evidence predicts a concrete improvement mechanism. For an ambitious
-   objective, prefer evidence that estimates the mechanism's contribution or attainable
-   upper bound before investing in its implementation.
+   when existing evidence predicts a concrete improvement mechanism. Prioritize a
+   production candidate when a controlled diagnostic comparison shows a credible gain
+   that can clear the session's minimum and respect the user constraints. The overall
+   objective can be reached through cumulative gains. Use the harness's acceptance
+   policy for each candidate and avoid inventing a larger promotion threshold. Use an
+   attainable upper bound to rank an untested mechanism when it changes the decision
+   to invest in it.
+9. For costly diagnostic methods, start with the cheapest representative check that
+   can prove the method can answer the question. Check compatibility, signal, coverage,
+   attribution, and probe overhead as relevant before spending a full workload on it.
+   If that check fails, change the method only when new evidence predicts a different
+   outcome. Prefer testing a controlled change once the evidence supports it over
+   pursuing finer attribution that would not change the next decision. Keep the full
+   accepted workload for candidate verification.
 
 For an `optimize` direction, include the concrete scope, supporting evidence, improvement
-mechanism, expected impact and confidence, validation, and main risk. For a `diagnose`
+mechanism, expected impact and confidence, validation, and main risk. Include a brief
+scope rationale that ties the chosen scope to the objective gap and the mechanism's
+attainable bound. The concrete scope may include several ownership boundaries when one
+mechanism requires them. Do not split a cross-boundary mechanism into artificial local
+hypotheses merely to make the edit smaller. For a `diagnose`
 direction, include the unresolved question, exact observation method, decision rule,
 and how each possible result changes the next optimization choice. Rank directions by
 expected information and impact, not by how easy they are to edit. One direction may
@@ -246,20 +293,22 @@ Respond with a DIRECTIONS block:
 
 ```
 DIRECTIONS:
-1. Kind: optimize | [files/targets] — Evidence: [...] — Mechanism/fix: [...] — Expected impact: high/medium/low; confidence: high/medium/low — Validation: [...] — Risk: [...]
+1. Kind: optimize | Scope: local|subsystem|end-to-end | [files/targets] — Evidence: [...] — Mechanism/fix: [...] — Expected impact: high/medium/low; confidence: high/medium/low — Validation: [...] — Risk: [...]
 ```
 
 Or, when causal evidence is missing:
 
 ```
 DIRECTIONS:
-1. Kind: diagnose | [scope] - Question: [...] - Method: [...] - Decision rule: [...] - Consequence: [...] - Risk: [...]
+1. Kind: diagnose | Scope: local|subsystem|end-to-end | [scope] - Question: [...] - Method: [...] - Decision rule: [...] - Consequence: [...] - Risk: [...]
 ```
 
 Each direction must produce evidence that changes a decision. An optimize direction may
 require multiple related edits; a diagnose direction may use read-only tools, run_shell,
 run_diagnostic, or transactional instrumentation without producing a candidate.
-Do NOT propose anything already tried in the log above.
+Use a positive diagnostic result to propose the corresponding production candidate.
+Carry the observed gain, correctness evidence, and minimal change into that direction.
+Revisit a failed experiment only when new evidence predicts a different outcome.
 
 If progress requires information or authority unavailable to the Agent, say:
 
@@ -302,11 +351,16 @@ Execute this specific direction:
    - `diagnose`: obtain the named observation and apply its decision rule. Do not turn
      it into a candidate edit. Read-only work is preferred; temporary instrumentation
      may use edit_file/create_file and run_shell or run_diagnostic, then report
-     `diagnosed`. The transaction will roll those edits back, so do not call run_target
-     merely to make diagnostic instrumentation look like a candidate.
+     `diagnosed`. Check that a costly method can collect useful evidence with a short
+     diagnostic probe before running it on the full workload, when feasible. If a
+     controlled comparison shows a credible gain within the constraints, record both
+     measurements, correctness evidence, and the smallest production change to verify
+     in the next optimization branch. The transaction will roll diagnostic edits back.
    - `optimize`: validate the causal premise with retained or newly obtained evidence,
      then implement only this direction. Related edits are allowed when required by the
-     same mechanism; do not introduce a second independent optimization.
+     same mechanism, including coordinated producer, transport, scheduler, and consumer
+     changes. Do not shrink a coherent direction to a single nearby helper merely to
+     reduce edit size. Do not introduce a second independent optimization.
 3. Use edit_file for transactional source changes (exact text matching required).
 4. If investigation disproves an optimize direction before any source change, do not
    edit and do not call run_target. Return `falsified` with the evidence that ruled it
@@ -329,8 +383,10 @@ verified candidate for consolidation and will otherwise restore the complete pre
 state automatically. Manual cleanup only adds unverified edits and can corrupt evidence.
 
 ## CRITICAL: Candidate source changes require run_target. Transactional diagnostic
-instrumentation instead requires an evidence-producing run_shell/run_diagnostic action
-and `status: diagnosed`; it is never eligible for acceptance.
+instrumentation can end with `status: diagnosed` after collecting decision evidence.
+Use `blocked` if an unavailable prerequisite prevents the experiment, or `falsified`
+if evidence rules it out. These outcomes can close and roll back edited branches
+without a candidate measurement.
 
 When done (success or failure), end with EXACTLY this block:
 
@@ -346,8 +402,7 @@ continuing. It ends this branch, not the session: strategy will receive the evid
 must consider other diagnostic or implementation directions. Only strategy may declare
 the whole objective BLOCKED after determining that no material alternative remains.
 Use `diagnosed` only when the direction produced decision evidence without a candidate.
-If you edited candidate code but never ran it, continue working and call run_target
-before RESULT.
+Use `verified` only after run_target has checked the candidate.
 """
 
 REPAIR_STRATEGIZE_INJECTION = """\
@@ -509,6 +564,7 @@ def build_system_prompt(
     validation_plan: str = "No automated validation steps detected; target output comparison is required.",
     session_goal: str = "optimize",
     diagnostic_capabilities: str = "Call run_diagnostic(action=\"list\") to inspect availability.",
+    minimum_improvement: float = 0.0,
 ) -> str:
     """Build the system prompt for the accepted session contract."""
     constraint_text = format_constraints(constraints)
@@ -524,8 +580,10 @@ def build_system_prompt(
         "fresh outputs/artifacts, and validation. Performance is diagnostic only for "
         "this session."
         if session_goal == "repair"
-        else "This is a performance optimization session. Candidate acceptance requires "
-        "both mechanical correctness and statistically credible improvement."
+        else "This is a performance optimization session. The harness evaluates each "
+        f"candidate against the current best with a configured minimum improvement of "
+        f"{minimum_improvement:.2%}. Correctness and the harness's measurement checks "
+        "still apply. The objective is the cumulative session target."
     )
     return SYSTEM_PROMPT.format(
         optimization_mode=optimization_mode,

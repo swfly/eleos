@@ -118,6 +118,33 @@ class MeasurementPolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(timeouts["observe"], 25)
             self.assertEqual(timeouts["validate"], 25)
 
+    async def test_required_only_skips_optional_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = lambda name: CommandSpec(
+                argv=(name,), timeout_s=1_000, label=name
+            )
+            plan = ExecutionPlan(
+                target="target",
+                run=command("timed"),
+                measurement_plan=MeasurementPlan(timed_commands=(command("timed"),)),
+                validation_plan=ValidationPlan(steps=(
+                    ValidationStep(command=command("required"), required=True),
+                    ValidationStep(command=command("optional"), required=False),
+                )),
+            )
+            runner = _RecordingRunner()
+            runtime = ProjectRuntime(
+                DiscoveryReport(root, plan, (), {}), runner=runner
+            )
+
+            results = await runtime.run_tests(required_only=True)
+
+            self.assertEqual([command.argv[0] for command, _ in results], ["required"])
+            self.assertEqual(
+                [config.command[0] for config in runner.configs], ["required"]
+            )
+
     def test_preflight_execution_log_is_supported_session_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             artifacts = SessionArtifacts(Path(directory), {})

@@ -45,7 +45,7 @@ class EngineConfig:
     cache_enabled: bool = True
     plan_overrides: PlanOverrides = field(default_factory=PlanOverrides)
     benchmark_runs: int = 0
-    minimum_improvement: float = 0.01
+    minimum_improvement: float = 0.0
     trial_timeout_s: float = 0.0
     optimization_mode: OptimizationMode = OptimizationMode.RUNTIME
     constraints: tuple[str, ...] = ()
@@ -120,7 +120,7 @@ class EngineSession:
             ),
             cache_enabled=bool(raw_config.get("cache_enabled", True)),
             benchmark_runs=int(raw_config.get("benchmark_runs", 0)),
-            minimum_improvement=float(raw_config.get("minimum_improvement", 0.01)),
+            minimum_improvement=float(raw_config.get("minimum_improvement", 0.0)),
             trial_timeout_s=float(raw_config.get("trial_timeout_s", 0.0)),
             optimization_mode=contract.mode,
             constraints=contract.constraints,

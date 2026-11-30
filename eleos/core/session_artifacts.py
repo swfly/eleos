@@ -359,7 +359,7 @@ class SessionArtifacts:
         summary: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
-        if status not in {"completed", "blocked", "error", "cancelled"}:
+        if status not in {"completed", "blocked", "error", "cancelled", "paused"}:
             raise ValueError(f"Invalid session status: {status}")
         if self._manifest["status"] != "running":
             raise RuntimeError(

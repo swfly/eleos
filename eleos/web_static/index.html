@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Eleos · 优化工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><b class="mark">E</b><strong>Eleos</strong><span>优化工作台</span></div>
+  <div class="header-actions"><span id="connection-status">连接中…</span><button id="settings-open">连接与设置</button></div>
+</header>
+<nav class="pane-tabs" aria-label="工作区切换"><button id="view-run" class="selected">运行现场</button><button id="view-observer">Observer</button></nav>
+<div id="notice" role="status" hidden></div>
+<main class="workspace">
+  <aside class="launch panel">
+    <div class="panel-title"><h1>开始一个任务</h1><span>NEW SESSION</span></div>
+    <p class="muted intro">准备好目标和模型，剩下的交给 Eleos。</p>
+    <form id="start-form">
+      <fieldset id="task-fields">
+        <section class="step">
+          <h2><i>1</i>选择项目与任务</h2>
+          <label for="project-dir">项目目录</label>
+          <div class="input-row"><input id="project-dir" placeholder="待优化源代码的本机绝对路径" required spellcheck="false"><button id="choose-project" type="button">选择文件夹</button></div>
+          <label for="kit-path">优化包 <span class="optional">可选</span></label>
+          <div class="input-row"><input id="kit-path" placeholder="包目录 / manifest.json / 初始化说明" spellcheck="false"><button id="choose-kit" type="button">选择文件夹</button><button id="import-kit" type="button">读取</button></div>
+          <p id="kit-status" class="hint">可直接使用 initialize-eleos 生成的 Baseline Kit。包中的脚本和数据保留在原路径。</p>
+          <label for="objective">任务目标 <span class="optional">导入包后可留空</span></label>
+          <textarea id="objective" rows="3" placeholder="例如：让这个工作负载快 2 倍，保持结果不变。"></textarea>
+          <details class="archives"><summary>继续已有会话</summary><div class="input-row"><select id="resume" aria-label="已有会话"><option value="">新建会话</option></select><button id="refresh-sessions" type="button">刷新</button></div><p class="hint">恢复时沿用归档契约和目标，不重新导入优化包。</p></details>
+        </section>
+        <section class="step">
+          <h2><i>2</i>连接模型</h2>
+          <div class="connection-card"><strong id="model-summary">尚未选择模型</strong><button type="button" id="setup-connection">配置连接</button></div>
+          <p class="hint">首次填写 API 地址和 key，刷新模型并选择。下次自动恢复设置。</p>
+        </section>
+      </fieldset>
+      <section class="step last">
+        <h2><i>3</i>交给 Eleos</h2>
+        <p id="readiness" class="readiness" aria-live="polite">请选择项目和任务。</p>
+        <button id="start" class="primary wide" type="submit" disabled>开始任务 →</button>
+        <p class="hint">点击后自动完成：检查项目 → 构建契约 → 预检 → 优化或修复。需要补充信息时会在运行区提示。</p>
+      </section>
+    </form>
+  </aside>
+
+  <section class="run panel">
+    <div class="panel-title"><h2>运行现场</h2><span id="status" class="status">未开始</span></div>
+    <div id="archive-info" class="archive-info" hidden>
+      <div class="archive-title"><strong>本次 Session 归档</strong><span id="archive-status"></span></div>
+      <code id="archive-path"></code>
+      <div class="archive-links">
+        <a id="open-transcript" target="_blank" rel="noreferrer">打开 transcript.jsonl</a>
+        <a id="open-conversation" target="_blank" rel="noreferrer">打开 conversation.md</a>
+        <button id="copy-archive-path" type="button">复制目录路径</button>
+        <button id="copy-diagnostics" type="button">复制诊断摘要</button>
+      </div>
+      <p class="hint">如果 Init 在建立 Agent 前失败，日志也会保存在这里；可提供 transcript.jsonl 分析问题。</p>
+    </div>
+    <div class="metrics"><div><span>当前阶段</span><b id="phase">等待启动</b></div><div><span>已接受改动</span><b id="accepted">0</b></div><div><span>本次耗时</span><b id="elapsed">—</b></div></div>
+    <div id="workflow" class="workflow">启动后，Init 会先验证任务是否具备执行条件。</div>
+    <section class="round-history" aria-labelledby="round-history-title">
+      <div class="history-heading"><div><h3 id="round-history-title">轮次历史</h3><span>每轮目的、方向、结果和结论</span></div><span id="round-count" class="history-count"></span></div>
+      <div id="round-history" class="round-history-list"><div class="empty-history">Agent 开始后，这里会显示每个诊断、优化或修复轮次。</div></div>
+    </section>
+    <div class="events-heading">详细事件日志</div>
+    <div id="events" class="events" aria-label="Agent 运行日志"><div class="empty"><span class="empty-symbol">→</span><h3>下一次改进，从这里开始</h3><p>左侧完成三步即可启动。<br>预检和执行进度会实时显示在这里。</p></div></div>
+    <div class="run-controls"><button id="retry" disabled>重试连接</button><button id="reject" disabled>放弃当前方向</button><button id="finish" disabled>完成会话</button><button id="stop" class="danger" disabled>停止</button><button id="new-session" disabled>新建</button></div>
+    <form id="context-form" class="composer"><label for="message">补充给 Agent</label><div class="input-row"><textarea id="message" rows="2" placeholder="补充要求或证据；在下一次模型请求生效。"></textarea><button id="send" type="submit" disabled>发送</button></div></form>
+  </section>
+
+  <aside class="observer panel">
+    <div class="panel-title"><h2>Observer</h2><span class="readonly">只读观察</span></div>
+    <p class="observer-intro">独立解释运行过程，不改变 Agent 的工作方向。</p>
+    <div id="observer-events" class="events" aria-label="Observer 对话"><div class="empty"><span class="empty-symbol">◌</span><h3>随时理解进展</h3><p>会话建立后，可以询问：<br>“刚才为什么放弃这个方向？”<br>“目前已经验证了什么？”</p></div></div>
+    <form id="observer-form" class="composer"><label for="observer-message">询问 Observer</label><textarea id="observer-message" rows="3" placeholder="预检通过、Agent 建立会话后可提问。"></textarea><button id="ask" type="submit" class="wide" disabled>提问</button></form>
+  </aside>
+</main>
+
+<dialog id="settings-dialog">
+  <div class="dialog-head"><div><h2>连接与设置</h2><p>通常只需要填写下面的连接信息。</p></div><button id="settings-close" aria-label="关闭设置">×</button></div>
+  <div class="dialog-body">
+    <label for="api-base">API 地址</label><input id="api-base" placeholder="https://api.openai.com/v1" spellcheck="false">
+    <label for="api-key">API key</label><input id="api-key" type="password" autocomplete="off" placeholder="填写 key；也可沿用启动环境配置">
+    <div class="label-row"><label for="model">模型</label><button id="refresh-models" type="button">刷新可用模型</button></div>
+    <input id="model" list="models" placeholder="刷新后选择，也可以手动填写" spellcheck="false"><datalist id="models"></datalist>
+    <p id="models-status" class="hint" aria-live="polite">读取 API 的 /models 列表，不会发起优化任务。</p>
+    <label for="effort">推理强度 <span class="optional">可选</span></label><select id="effort"><option value="">服务默认</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+    <details class="advanced"><summary>高级设置 <span>可全部留空，由 Init 根据任务确定</span></summary>
+      <div class="advanced-grid">
+        <div><label for="target">目标提示</label><input id="target"></div><div><label for="workload">工作负载提示</label><input id="workload"></div>
+        <div><label for="mode">类别提示</label><select id="mode"><option value="">自动推断</option><option value="runtime">运行性能</option><option value="build">构建性能</option></select></div>
+        <div class="full"><label for="constraints">约束（每行一条）</label><textarea id="constraints"></textarea></div>
+        <div class="full"><label for="initial-context">工作流背景 / 初始化说明</label><textarea id="initial-context" rows="4"></textarea></div>
+        <div><label for="build-commands">构建命令（每行一条）</label><textarea id="build-commands"></textarea></div><div><label for="test-commands">验证命令（每行一条）</label><textarea id="test-commands"></textarea></div>
+        <div class="full"><label for="run-command">运行命令</label><input id="run-command"></div>
+        <div><label for="artifacts">产物路径（每行一条）</label><textarea id="artifacts"></textarea></div><div><label for="build-inputs">构建输入（每行一条）</label><textarea id="build-inputs"></textarea></div>
+        <div class="full"><label for="reset-paths">Reset 路径（每行一条）</label><textarea id="reset-paths" placeholder=".eleos/measurements/…"></textarea></div>
+        <div><label for="benchmark-runs">采样次数（0 = 自动）</label><input id="benchmark-runs" type="number" min="0" max="20" value="0"></div>
+        <div><label for="trial-timeout">候选超时秒数（0 = 自动）</label><input id="trial-timeout" type="number" min="0" value="0"></div>
+        <div><label for="min-improvement">最小改进百分比 <span class="optional">0 = 根据重复样本判断</span></label><input id="min-improvement" type="number" min="0" step="any" value="0"></div>
+      </div>
+    </details>
+  </div>
+  <div class="dialog-foot"><span id="save-status" role="status">所有设置（包括 key）保存在当前浏览器。</span><button id="save-settings" class="primary">保存设置</button></div>
+</dialog>
+</body>
+</html>

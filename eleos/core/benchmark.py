@@ -25,9 +25,9 @@ class BenchmarkComparison:
 
 
 class BenchmarkGate:
-    """Require both a useful effect size and evidence above observed noise."""
+    """Accept improvements that clear the configured floor and observed noise."""
 
-    def __init__(self, minimum_improvement: float = 0.01, z_score: float = 1.96) -> None:
+    def __init__(self, minimum_improvement: float = 0.0, z_score: float = 1.96) -> None:
         if minimum_improvement < 0:
             raise ValueError("minimum_improvement must be non-negative")
         self.minimum_improvement = minimum_improvement
@@ -70,11 +70,13 @@ class BenchmarkGate:
                 f"the {self.z_score:.2f}x noise margin {margin:.6f}s"
             )
         else:
-            conservative_minimum = max(self.minimum_improvement, 0.05)
-            accepted = relative >= conservative_minimum
+            # A single sample has no noise estimate.  Expensive workloads use
+            # this path by default; use the caller's configured floor rather
+            # than silently imposing a 5% hurdle.
+            accepted = relative >= self.minimum_improvement
             reason = (
                 f"only {len(baseline)}/{len(candidate)} sample(s); requiring "
-                f"{conservative_minimum * 100:.2f}% improvement"
+                f"{self.minimum_improvement * 100:.2f}% improvement"
             )
 
         return BenchmarkComparison(

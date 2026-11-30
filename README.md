@@ -208,25 +208,85 @@ Eleos does not infer capabilities from the model name.
 
 ## Quick start
 
-After installing Eleos and configuring the provider and API key, start the TUI by
-omitting `--headless`:
+After installing Eleos and configuring the provider and API key, start the local Web
+console with the zero-configuration command:
 
 ```bash
-python -m eleos /path/to/project --model openai/<model>
+python -m eleos
 ```
 
-For example, a provider that exposes GPT-5.6 Sol and supports `max` effort can be
-started with:
+Open <http://127.0.0.1:8765>. The console guides you through three steps:
+
+1. Select the source project directory, then import a Baseline Kit or describe the task.
+2. Open **连接与设置**, enter the API base and key, click **刷新可用模型**, and select
+   a model. Compatible services are queried at `<API base>/models`; you can also type
+   a model name if the service does not expose a list.
+3. Click **开始任务** when the readiness message says the required fields are filled.
+   Init inspects the evidence and authors a contract; automatic preflight must pass
+   before the Agent proceeds. Missing information is requested in the central run pane.
+
+The left column handles task setup, the center shows the live Worker log, and the
+right column is the independent read-only Observer conversation. Advanced command,
+constraint, sampling, and timeout settings are collapsed and normally need no input.
+To select an initial project directory or a different port from the command line:
 
 ```bash
-python -m eleos /path/to/project \
-  --model openai/gpt-5.6-sol \
-  --reasoning-effort max
+python -m eleos /path/to/project --port 8765
 ```
+
+The legacy Textual interface remains available with `python -m eleos --tui`.
+
+The repository also includes convenience launchers:
+
+```bat
+run_eleos.bat
+```
+
+```bash
+bash run_eleos.sh
+```
+
+Both invoke `python -m eleos` and forward any additional arguments.
 
 Describe the target, representative workload, objective, constraints, and correctness
 requirements. Eleos inspects the project, presents `SESSION_PROPOSAL`, and automatically
 runs the contract preflight.
+
+### Run the browser console
+
+The explicit equivalent of the default launch is:
+
+```bash
+python -m eleos /path/to/project --web --port 8765 --model openai/<model>
+```
+
+Open <http://127.0.0.1:8765>. The page shows the live event stream, Agent state,
+accepted changes, archived Sessions, setup context, Observer queries, and stop/finish
+controls. The server binds to localhost by default. Every setting, including the API
+key, is saved in this browser's local storage and restored on the next visit; the key
+is never written to the session archive. A Web session archive is created as soon as
+you click **Start**; the center pane shows its local directory and opens
+`transcript.jsonl`, including Init failures that happen before an Agent is created.
+The Web console uses the same
+LLM-authored contract, preflight, transaction, and acceptance path as the TUI.
+
+### Import a Baseline Kit
+
+In **优化包**, enter the local kit directory, its `manifest.json`, or a UTF-8 Markdown /
+TXT initialization handoff, then click **读取**. Directories use `manifest.json`;
+archives should be extracted first. Import reads documents in place and does not copy
+protected scripts or fixtures into the source project. A manifest's optional
+`project_root` fills the project field, and `handoff_file` includes a companion handoff
+inside the kit directory. The documents together must fit within 512 KiB; large
+fixtures and evidence remain referenced by their original paths.
+
+After importing, the task objective can be left blank: Init uses the kit's goal and
+objective, including repair goals, without substituting a default speedup request.
+Old free-form manifests remain supported. A displayed `ready` status is the kit
+author's claim; only Init verification and automatic preflight establish the executable
+contract and accepted baseline. The bundled `initialize-eleos` skill now produces
+`manifest.json` plus `eleos-handoff.md` with the project, goal, readiness, prerequisites,
+commands, trust evidence, and remaining limitations needed for this workflow.
 
 ## End-to-end optimization example
 
@@ -257,6 +317,7 @@ With the provider environment variables set, launch the example without `--headl
 
 ```bash
 python -m eleos \
+  --tui \
   --mode runtime \
   --run-command "python -B slow_primes.py 20000" \
   --test-command "python -B -m unittest -q" \
@@ -317,7 +378,7 @@ The run should proceed through these mechanically visible stages:
 2. Automatic preflight executes that exact contract and records the baseline. It is
    reused as the initial Agent evidence rather than immediately benchmarked again.
 3. Agent investigates and edits `slow_primes.py` transactionally. Each candidate must
-   keep exact stdout, pass both unit tests, exceed the 5% per-candidate threshold, and
+   keep exact stdout, pass both unit tests, improve the measured current best, and
    contribute toward the 3x session objective.
 4. On success, Eleos prints `Done. Best: ... (...x speedup)` and writes the final report
    into the example's `.eleos` session archive. If the model cannot produce a verified
