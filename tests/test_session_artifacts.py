@@ -307,13 +307,13 @@ class AgentReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 agent._best_samples = [1.0]
                 return True
 
-            async def strategize() -> str | None:
+            async def loop(*_args, **_kwargs) -> str | None:
                 strategy_started.set()
                 await agent._await_rejectable(asyncio.sleep(10))
                 return None
 
             agent._observe = observe
-            agent._strategize = strategize
+            agent._tool_loop = loop
             task = asyncio.create_task(agent.run())
             await strategy_started.wait()
 
@@ -355,11 +355,17 @@ class AgentReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 metadata={"project_type": "test fixture"},
             )
 
+            from unittest.mock import AsyncMock
+            from eleos.llm import CompletionResult
+
             first = Agent(
                 target="main.py",
                 objective="under 10s",
                 project_dir=root,
                 execution_plan=plan,
+            )
+            first._complete_with_progress = AsyncMock(
+                return_value=CompletionResult(content="Baseline already under 10s.")
             )
             first_id = first._artifacts.session_id
             await first.run()
@@ -367,7 +373,7 @@ class AgentReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8"
             )
             self.assertNotIn(historical, first_report)
-            self.assertIn("No optimization attempts were recorded", first_report)
+            self.assertIn("No optimization checkpoints were accepted", first_report)
             self.assertIn(first_id, first_report)
 
             second = Agent(
@@ -377,12 +383,15 @@ class AgentReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 constraints=("preserve stdout",),
                 execution_plan=plan,
             )
+            second._complete_with_progress = AsyncMock(
+                return_value=CompletionResult(content="Baseline already under 10s.")
+            )
             second._hypothesis_history.append(
                 "- falsified: CURRENT_BRANCH_MARKER"
             )
             await second.run()
             latest_report = (memory_dir / "report.md").read_text(encoding="utf-8")
-            self.assertIn("Hypothesis Outcomes", latest_report)
+            self.assertIn("Checkpoint Outcomes", latest_report)
             self.assertIn("CURRENT_BRANCH_MARKER", latest_report)
             self.assertNotIn(historical, latest_report)
             latest_preflight = json.loads(

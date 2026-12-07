@@ -769,13 +769,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             saved = SessionArtifacts._read_json(directory / "checkpoint.json").get("agent", {})
             tree = saved.get("exploration")
-            through = tree.get("legacy_through", 0) if tree else saved.get("hypothesis_sequence", 0)
+            checkpoints = list(saved.get("flexible_accepted_ledger") or [])
+            rejected = list(saved.get("flexible_rejected_ledger") or [])
+            through = tree.get("legacy_through", 0) if tree else (0 if checkpoints else saved.get("hypothesis_sequence", 0))
             legacy = []
             if through:
                 legacy = [{"sequence": r.sequence, "variant": r.direction, "status": r.status,
                            "outcome": r.description, "time_s": r.candidate_time_s}
                           for r in HypothesisLibrary(root).session_records(session) if r.sequence <= through]
-            self._json({"session_id": session, "tree": tree, "legacy": legacy})
+            self._json({
+                "session_id": session,
+                "checkpoints": checkpoints,
+                "rejected": rejected,
+                "tree": tree,
+                "legacy": legacy,
+            })
             return
         if parsed.path == "/api/events":
             queue = self.job.subscribe()

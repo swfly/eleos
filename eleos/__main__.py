@@ -285,11 +285,6 @@ def main() -> None:
         default=0.0,
         help="Minimum relative speed improvement to accept (default: 0%%; noise is checked from repeated samples)",
     )
-    parser.add_argument(
-        "--flexible",
-        action="store_true",
-        help="Use the streamlined single-loop engineering workflow (preserves all mechanical verification and rollback)",
-    )
 
     args = parser.parse_args()
     if args.baseline_only and (not args.headless or args.resume or args.web or args.tui):
@@ -465,7 +460,6 @@ def main() -> None:
                 constraints=constraints,
                 initial_context=initial_context,
                 baseline_only=args.baseline_only,
-                flexible_exploration=args.flexible,
             ))
         except KeyboardInterrupt:
             print("\nInterrupted.", file=sys.stderr)
@@ -512,7 +506,6 @@ async def _run_headless(
     constraints: tuple[str, ...] = (),
     initial_context: tuple[str, ...] = (),
     baseline_only: bool = False,
-    flexible_exploration: bool = False,
 ) -> None:
     """Run the agent without TUI — log everything to stdout."""
     from eleos.engine.events import EventKind
@@ -714,7 +707,6 @@ async def _run_headless(
         minimum_improvement=minimum_improvement,
         trial_timeout_s=trial_timeout_s,
         constraints=tuple(dict.fromkeys((*preflight.config.constraints, *constraints))),
-        flexible_exploration=flexible_exploration,
     )
 
     engine = EngineSession(config)

@@ -136,41 +136,32 @@ cannot be represented reliably as one argv element; it does not enable an implic
 
 ### Transactions and evidence
 
-- Every edit is transactional; failed branches and integrations roll back.
+- Every edit is transactional; uncommitted edits can be reverted cleanly via
+  `revert_edits()` or automatically rolled back on session stop/failure/cancellation.
 - Source tracking is write-driven. Init does not predict a tracked-files list; the
-  transaction layer records each file on its first actual edit or creation.
-- A branch with no net filesystem change does not trigger expensive measurement.
+  transaction layer records each file on its first actual edit or creation, preserving
+  pre-existing user dirty files untouched.
+- Calling `run_target()` with no net filesystem change does not trigger expensive
+  measurement.
+- `run_shell` blocks irreversible repository/history wiping commands (`git reset --hard`,
+  `git checkout --`, `git restore`, `git clean`, `git stash drop/clear`, `rm -rf` on root
+  or `.git`).
 - Performance tradeoffs require explicit user authorization.
-- Hypotheses and outcomes are persisted even when rejected.
-- Diagnosis is a first-class non-candidate branch outcome. Read-only investigation or
-  transactionally rolled-back instrumentation may produce durable decision evidence
-  without invoking candidate measurement. It can never be accepted as an optimization.
-- An optimization session may promote an active diagnosis to a candidate in the same
-  transaction. A source A/B uses the normal edit, verification, and consolidation path.
-  Phase-local tool visibility and an unimplemented candidate are internal next steps.
+- Winning verified `run_target()` trials auto-commit in place as checkpoint `v{N}`,
+  save a resumable checkpoint, and reopen a fresh rollback transaction so subsequent
+  wins stack directly on top.
 - Checked diagnostic experiments declare an executable probe and dependent steps.
   The current probe must satisfy at least one runtime output or freshness check before
-  dependent commands can start. Failed steps and skipped work are mechanical evidence
-  regardless of the model's branch label. A diagnostic decision and its evidence feed
-  the next strategy request without changing the session acceptance contract.
-- Mechanical failures preserve the model's bounded diagnosis plus exact phase, exit,
-  timeout, and stderr evidence in the hypothesis ledger. Retrying an equivalent
-  implementation requires new evidence that predicts a materially different result.
-- Consolidation lessons feed the next strategy request.
-- Phase-local LLM/tool history is compacted after strategy and consolidation; the full
-  unmodified event stream remains in the transcript for auditability.
-- Strategy compaction carries a bounded, deduplicated working set of exact discovery
-  evidence into the selected branch and across safe-boundary checkpoints. Branches
-  using only discovery tools can carry those results back into strategy. Rejected
-  edited branches return to their pre-branch evidence. A committed source baseline
-  invalidates old observations.
-- The harness records a bounded summary of the outcome for every completed direction.
-  Every repeated strategy prompt contains the complete per-session summary index plus
-  bounded recent hypothesis details and integration lessons. Complete detailed
-  experiment history remains durable and is retrieved through generic hypothesis
-  search/inspection tools rather than copied into every provider request.
-- A malformed or tool-shaped strategy response receives explicit structural feedback
-  with its tools still available; it must not be interpreted as an empty strategy.
+  dependent commands can start. Diagnostic runs never establish candidate acceptance.
+- Long-session context is bounded via atomic-group chunked sliding-window eviction to
+  preserve KV prompt cache prefix stability, while the full unmodified event stream
+  remains in the transcript for auditability.
+- Every active Agent request appends a compact, mechanical trailing state ledger
+  (`[Session State Ledger — Mechanical Ground Truth]`) after retained conversation
+  history without mutating the cached prefix. The ledger anchors verified baseline/best
+  metrics, accepted checkpoints `v1..vN`, currently uncommitted files from
+  `SourceManager`, and recent unaccepted/reverted attempts across long sessions and
+  checkpoint resumes.
 
 ### LLM lifecycle and persistence
 
@@ -182,24 +173,15 @@ cannot be represented reliably as one argv element; it does not enable an implic
   submission, disable tools, reject work, or terminate the session.
 - Init uses bounded evidence compaction to control prompt size while the full tool
   history remains in the session transcript for auditability.
-- After preflight the Worker maps the workload architecture against real source
-  locations and proposes mechanisms with distinct observable predictions. Each direction
-  owns persistent method sessions and each method owns controlled variant experiments.
-  The harness selects the first open direction in plan order. Closure requires a completed
-  local experiment and may also cite evidence explicitly linked from other directions.
-  Repeated tool observations can return a stalled branch to planning with an inconclusive
-  outcome. Retire repeatedly stalled methods and record unresolved directions honestly.
-  The source experiment retains its control and outcome.
-  Safe-boundary checkpoints own this tree and its selected direction.
-  Later work inherits the code map and checks changed file anchors before relying on them.
-- Strategy, branch, consolidation, and the outer Agent workflow have no request,
-  hypothesis, retry, or phase-count budgets. Optimization continues through the planned
-  directions, including after meeting the performance target. A verified repair, user
-  stop, or concrete unavailable external condition can terminate work. User-specified
-  time or cost limits may add an explicit independent budget.
-- A branch-level `blocked` result ends only that direction and becomes evidence for the
-  next strategy request. Only strategy may declare the session globally blocked after
-  considering the retained evidence and remaining alternatives.
+- After preflight the Worker operates in a single continuous engineering loop with full
+  transactional editing (`edit_file`, `create_file`, `revert_edits`), development shell
+  inspection (`run_shell`), diagnostic tools, and mechanical `run_target()` verification.
+  Repeated read-only tool observations trigger a non-terminating nudge to edit, probe,
+  verify, revert, or finish.
+- The Agent workflow has no request, hypothesis, retry, or phase-count budgets.
+  Optimization continues until the Worker concludes major bottlenecks have been explored
+  or hits an unavailable external blocker. A verified repair or user stop can also
+  terminate work. User-specified time or cost limits may add an explicit independent budget.
 - Each provider attempt consumes a streaming response with a finite initial-response and
   between-chunk inactivity timeout (`ELEOS_LLM_TIMEOUT_S`, default 180s) plus a hard
   total timeout (`ELEOS_LLM_TOTAL_TIMEOUT_S`, default 1800s).

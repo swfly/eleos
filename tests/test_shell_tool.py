@@ -29,20 +29,12 @@ def _python_shell_command(script: str) -> str:
 
 
 class AgentShellToolTests(unittest.IsolatedAsyncioTestCase):
-    async def test_shell_is_available_in_transactional_execution_states(self) -> None:
-        strategize = {
-            tool["function"]["name"] for tool in get_tools_for_state("strategize")
+    async def test_shell_is_available_in_unified_agent_state(self) -> None:
+        tools = {
+            tool["function"]["name"] for tool in get_tools_for_state("agent")
         }
-        branch = {
-            tool["function"]["name"] for tool in get_tools_for_state("branch")
-        }
-        consolidate = {
-            tool["function"]["name"] for tool in get_tools_for_state("consolidate")
-        }
-
-        self.assertNotIn("run_shell", strategize)
-        self.assertIn("run_shell", branch)
-        self.assertIn("run_shell", consolidate)
+        self.assertIn("run_shell", tools)
+        self.assertIn("revert_edits", tools)
 
     async def test_shell_supports_cwd_env_stdin_unicode_and_full_logs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

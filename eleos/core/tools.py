@@ -15,7 +15,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from eleos.core.candidates import CandidateArtifact
 from eleos.core.conversation import Conversation, ToolCall
 from eleos.core.diagnostics import DiagnosticToolbox
 from eleos.core.hypotheses import HypothesisLibrary, compact_attempt_summary, direction_scope
@@ -542,85 +541,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "inspect_candidate",
-            "description": (
-                "Inspect a verified optimization candidate by ID. Returns its full "
-                "ordered edits, unified diff, and benchmark evidence. Available only "
-                "during consolidation."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "candidate_id": {
-                        "type": "string",
-                        "description": "Candidate ID from the integration summary",
-                    },
-                },
-                "required": ["candidate_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "apply_candidate",
-            "description": (
-                "Mechanically replay a verified candidate's complete ordered edit list. "
-                "Fails atomically if its edits conflict with the current source. Run the "
-                "target again after applying. Available only during consolidation."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "candidate_id": {
-                        "type": "string",
-                        "description": "Candidate ID from the integration summary",
-                    },
-                },
-                "required": ["candidate_id"],
-            },
-        },
-    },
 ]
 
-# Tool sets for different states
-STRATEGIZE_TOOLS = {
-    "read_file", "list_files", "search", "profile_target", "run_diagnostic",
-    "search_hypotheses", "inspect_hypothesis",
-}
-BRANCH_TOOLS = {
-    "read_file", "list_files", "search", "edit_file", "create_file",
-    "run_shell", "run_target", "profile_target", "run_diagnostic",
-    "inspect_hypothesis", "search_hypotheses", "recall_tool_result",
-}
-CONSOLIDATE_TOOLS = {
-    "read_file", "list_files", "search", "edit_file", "create_file",
-    "run_shell", "run_target", "profile_target", "inspect_candidate", "apply_candidate",
-}
-FLEXIBLE_TOOLS = {
+# Unified tool set for the continuous engineering loop.
+AGENT_TOOLS = {
     "read_file", "list_files", "search", "edit_file", "create_file", "revert_edits",
-    "run_shell", "run_target", "profile_target", "run_diagnostic", "recall_tool_result",
+    "run_shell", "run_target", "profile_target", "run_diagnostic",
+    "recall_tool_result", "search_hypotheses", "inspect_hypothesis",
 }
 
 
-def get_tools_for_state(state: str) -> list[dict[str, Any]]:
-    """Return tool definitions filtered for the given state."""
-    allowed: set[str]
-    if state == "strategize":
-        allowed = STRATEGIZE_TOOLS
-    elif state == "branch":
-        allowed = BRANCH_TOOLS
-    elif state == "consolidate":
-        allowed = CONSOLIDATE_TOOLS
-    elif state == "flexible":
-        allowed = FLEXIBLE_TOOLS
-    else:
-        allowed = set()
-
-    return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]
+def get_tools_for_state(state: str = "agent") -> list[dict[str, Any]]:
+    """Return tool definitions for the active agent session."""
+    if not state:
+        return []
+    return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in AGENT_TOOLS]
 
 
 _REQUIRED_TOOL_ARGS: dict[str, tuple[str, ...]] = {
@@ -629,8 +564,6 @@ _REQUIRED_TOOL_ARGS: dict[str, tuple[str, ...]] = {
     "edit_file": ("path",),
     "create_file": ("path", "content"),
     "inspect_hypothesis": ("hypothesis_id",),
-    "inspect_candidate": ("candidate_id",),
-    "apply_candidate": ("candidate_id",),
     "run_shell": ("command",),
     "run_diagnostic": ("action",),
 }
@@ -701,8 +634,6 @@ def _validate_tool_args(name: str, args: Any, *, project_dir: Path | None = None
         "create_file": ("path", "content"),
         "search_hypotheses": ("query", "status"),
         "inspect_hypothesis": ("hypothesis_id",),
-        "inspect_candidate": ("candidate_id",),
-        "apply_candidate": ("candidate_id",),
         "run_shell": ("command", "cwd", "stdin", "output_encoding"),
         "run_diagnostic": ("action", "tool", "cwd", "stdin", "output_encoding"),
     }
@@ -963,7 +894,6 @@ class ToolExecutor:
             session_artifacts.last_command_log_sequence("shell", "shell")
             if session_artifacts else 0
         )
-        self._candidates: dict[str, CandidateArtifact] = {}
         self._diagnostic_toolbox: DiagnosticToolbox | None = None
         self._shell_runner = Runner()
         self._discovery_cache: dict[tuple[str, str], str] = {}
@@ -1012,10 +942,6 @@ class ToolExecutor:
     def diagnostic_prompt_summary(self) -> str:
         """Return compact discovered capabilities for the cached system prompt."""
         return self._diagnostics().prompt_summary()
-
-    def register_candidates(self, candidates: list[CandidateArtifact]) -> None:
-        """Replace the candidates available to the current consolidation."""
-        self._candidates = {candidate.candidate_id: candidate for candidate in candidates}
 
     def set_measurement_repeat(self, repeat: int) -> None:
         """Lock the repeat count selected by the harness baseline pilot."""
@@ -1207,43 +1133,12 @@ class ToolExecutor:
                     ),
                 }, ensure_ascii=False)
 
-            elif name == "inspect_candidate":
-                candidate = self._candidates.get(args["candidate_id"])
-                if candidate is None:
-                    return _tool_error(
-                        "unknown_candidate",
-                        f"Unknown candidate ID '{args['candidate_id']}'.",
-                        "use inspect_candidate with an ID from the candidate summary",
-                    )
-                return json.dumps(candidate.as_dict(), indent=2, ensure_ascii=False)
-
-            elif name == "apply_candidate":
-                candidate = self._candidates.get(args["candidate_id"])
-                if candidate is None:
-                    return _tool_error(
-                        "unknown_candidate",
-                        f"Unknown candidate ID '{args['candidate_id']}'.",
-                        "use inspect_candidate with an ID from the candidate summary",
-                    )
-                errors = self._sm.apply_edits(list(candidate.edits))
-                if errors:
-                    return _tool_error(
-                        "candidate_conflict",
-                        "Candidate could not be applied atomically: " + " | ".join(errors),
-                        "inspect the candidate and current files; do not retry unchanged edits",
-                        retryable=False,
-                    )
-                for edit in candidate.edits:
-                    self._track_dynamic_input(edit["path"])
-                self._invalidate_verification()
-                return f"OK: Applied candidate '{candidate.candidate_id}'"
-
             elif name == "run_target":
                 if self._sm.branch_active and not self._sm.has_branch_changes():
                     return _tool_error(
                         "no_net_changes",
-                        "run_target requires a net filesystem change in the active branch.",
-                        "make a coherent source change, or finish the branch as ruled out",
+                        "run_target requires a net filesystem change in the active transaction.",
+                        "apply a coherent source change via edit_file/create_file before calling run_target",
                         retryable=False,
                     )
                 try:

@@ -46,16 +46,16 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                 initial_baseline=RunResult(stdout="stable", stderr="", exit_code=0, wall_time_s=2),
                 initial_validation_count=1,
             )
-            with patch.object(agent, "_run_strategy_cycle", new_callable=AsyncMock) as strategy:
+            with patch.object(agent, "_run_flexible_cycle", new_callable=AsyncMock) as cycle:
                 await agent.run(pause_after_baseline=True)
-                strategy.assert_not_awaited()
+                cycle.assert_not_awaited()
             self.assertEqual(agent._artifacts.list_sessions(root)[0]["status"], "paused")
             restored = await EngineSession.from_archive(root, agent.session_id).prepare()
             self.assertEqual(restored._checker.baseline, "stable")
             with patch.object(restored, "_observe", new_callable=AsyncMock) as observe:
-                with patch.object(restored, "_run_strategy_cycle", new_callable=AsyncMock) as strategy:
+                with patch.object(restored, "_run_flexible_cycle", new_callable=AsyncMock) as cycle:
                     await restored._run_session()
-                strategy.assert_awaited_once()
+                cycle.assert_awaited_once()
                 observe.assert_not_awaited()
 
     async def test_engine_restores_explicit_agent_checkpoint_by_session_id(self) -> None:

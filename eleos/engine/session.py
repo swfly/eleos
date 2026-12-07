@@ -54,7 +54,6 @@ class EngineConfig:
     # Legacy mirror for callers that have not migrated to SessionContract.
     execution_plan: ExecutionPlan | None = None
     preflight_evidence: PreflightEvidence | None = None
-    flexible_exploration: bool = False
 
 
 class EngineSession:
@@ -127,7 +126,6 @@ class EngineSession:
             constraints=contract.constraints,
             session_contract=contract,
             execution_plan=contract.plan,
-            flexible_exploration=bool(raw_config.get("flexible_exploration", False)),
         )
         return cls(
             config,
@@ -187,7 +185,6 @@ class EngineSession:
                 if self.config.observer_reasoning_effort is not None
                 else self.config.reasoning_effort
             ),
-            flexible_exploration=self.config.flexible_exploration,
         )
 
     async def prepare(self) -> Agent:

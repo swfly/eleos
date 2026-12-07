@@ -363,10 +363,9 @@ def test_artifact_endpoint_serves_init_transcript(tmp_path):
             assert 'init diagnostic' in response.read().decode('utf-8')
 
 
-def test_exploration_endpoint_loads_selected_archive_and_preserves_legacy_experiments(tmp_path):
+def test_exploration_endpoint_loads_selected_archive_and_checkpoint_ledger(tmp_path):
     from eleos.core.hypotheses import HypothesisLibrary, HypothesisRecord
     from eleos.core.session_artifacts import SessionArtifacts
-    from eleos.core.exploration import Exploration
     root = tmp_path / "archive-project"
     archive = SessionArtifacts(root, {})
     HypothesisLibrary(root).save(HypothesisRecord(
@@ -376,14 +375,18 @@ def test_exploration_endpoint_loads_selected_archive_and_preserves_legacy_experi
     ))
     path = "/api/exploration?" + urlencode({"project_dir": str(root), "session_id": archive.session_id})
     with server(Handler, job=WebJob(tmp_path)) as base:
-        archive.write_json("checkpoint.json", {"agent":{"hypothesis_sequence":1}})
+        archive.write_json("checkpoint.json", {"agent": {"hypothesis_sequence": 1}})
         with urlopen(base + path, timeout=3) as res:
             data = json.load(res)
         assert data["tree"] is None and data["legacy"][0]["outcome"] == "observation survived"
-        tree = Exploration(legacy_through=1)
-        archive.write_json("checkpoint.json", {"agent":{"exploration":tree.snapshot()}})
+        archive.write_json("checkpoint.json", {"agent": {
+            "flexible_accepted_ledger": [{"version": 1, "time_s": 38.5, "speedup": 1.56, "files": ["hot.cpp"], "summary": "v1 win"}],
+            "flexible_rejected_ledger": [{"kind": "reverted", "after_v": 1, "files": ["tmp.cpp"], "reverted": True, "reason": "slower"}],
+        }})
         with urlopen(base + path, timeout=3) as res:
-            assert json.load(res)["tree"]["legacy_through"] == 1
+            ledger_data = json.load(res)
+        assert ledger_data["checkpoints"][0]["version"] == 1
+        assert ledger_data["rejected"][0]["reverted"] is True
 
 
 def test_native_folder_picker_uses_windows_dialog_without_touching_selected_path(monkeypatch):

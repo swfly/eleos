@@ -72,9 +72,9 @@ generic discovery tools, so generated data in a large repository cannot flood in
 ## Core loop
 
 ```text
-inspect -> define contract -> preflight -> observe -> hypothesize
-        -> diagnose or edit -> measure candidates -> verify -> consolidate
-        -> continue from evidence
+inspect -> define contract -> preflight -> observe
+        -> continuous engineering loop (read / run_shell / edit_file / run_target / revert_edits)
+        -> mechanical gate -> auto-commit checkpoint vN -> continue stacking wins
 ```
 
 No change is accepted from an LLM claim. Optimization requires measured improvement,
@@ -83,50 +83,29 @@ then a candidate that exits successfully while preserving stable output and pass
 declared validation. Repair completion assertions qualify the nonzero baseline's failure
 stage only; a successful candidate may remove those failure symptoms and is judged by
 its zero exit, current-sample output/artifacts, exact baseline output, and validation.
-LLM request and hypothesis counts are audit sequences. Optimization completes after
-the planned directions have evidence-backed conclusions. User cancellation, an unavailable
-external prerequisite, or a mechanically verified repair can also end a session.
-When causal evidence is insufficient, strategy may select a diagnostic direction
-instead of forcing a candidate edit. Read-only diagnostics or transactionally rolled
-back instrumentation produce durable decision evidence but are never eligible for
-candidate acceptance. When diagnosis identifies a source change for an A/B, the
-Agent can implement and verify it in the same transaction. Calling `run_target`
-submits the edits to the ordinary candidate acceptance process.
-Repeated equivalent mechanical failures without a new
-discriminator close that implementation path rather than creating another retry script.
-A branch blocked by a missing tool or authority ends only that direction and returns its
-evidence to strategy. The session ends as blocked only when strategy determines that no
-material alternative remains.
 
 When a contract declares preparation and editable build inputs, preflight temporarily
 makes those inputs stale and runs reset plus preparation through the exact contract
-Runner before accepting the baseline. Their timestamps are restored afterward. This
-rejects build commands that exit successfully only because artifacts were already
-current. Fresh reference/candidate failures retain their exact benchmark variant,
-phase, exit status, timeout, and diagnostic tail for the next strategy request.
+Runner before accepting the baseline. Their timestamps are restored afterward.
 
-After preflight the Worker reads representative source ranges and records a shared
-architecture overview with file and symbol references, module responsibilities, and data
-flow in `code-map.json`. Each direction describes a suspected mechanism and an observable
-prediction. Method sessions test variants against a named control and decision criterion.
-The Worker investigates the first open direction in plan order. Closing a direction
-requires evidence from at least one of its own completed experiments. A completed measurement
-can inform several directions through links that explain its implication for each.
-Each experiment uses the existing transactional verification and consolidation gates.
-Strategy and branches inherit the architecture map. A changed file marks its entries
-for review. Large maps can be consulted by path without loading their entire contents.
-
-The Web exploration tree shows current and archived directions, method sessions, controls,
-experiment outcomes and closure evidence. Methods have no fixed experiment count.
-The optimizer continues past its performance target until each planned direction has
-a conclusion or a documented external blocker. Unresolved directions retain their
-inconclusive status and outstanding variants. A verified repair ends the repair run.
-Within an experiment, recurring tool observations trigger a warning and then a return
-to planning if the repetition persists. Two successive stalled experiments on the same
-baseline retire that method. If two successive methods stall this way, the direction
-is recorded as inconclusive and the next direction starts.
-Checkpoints preserve the selected direction, open methods and experiment history.
-Experiments predating the tree remain available for inspection and citation.
+After preflight, Eleos runs a single continuous engineering loop backed by transactional
+source management and mechanical verification:
+- All source edits use `edit_file` (supporting atomic multi-edit batches) or `create_file`;
+  destructive repository commands in `run_shell` are mechanically blocked.
+- `run_shell` supports fast incremental builds, smoke tests, and profiling, but never
+  establishes acceptance. Only `run_target()` runs the locked contract workload and gates.
+- When `run_target()` passes all verification checks and beats the current best metric
+  (or verifies a repair), the harness commits the working tree in place as checkpoint `vN`,
+  saves a resumable checkpoint, and opens a fresh rollback transaction so the next win
+  stacks directly on top.
+- If `run_target()` fails or regresses, edits stay in place so the Worker can diagnose and
+  refine immediately, or call `revert_edits()` to cleanly restore checkpoint `vN` without
+  touching pre-existing user dirty files. Any uncommitted edits left on stop/exit roll back
+  automatically.
+- Long sessions bound live context with chunked atomic-group sliding eviction (preserving
+  provider KV prompt cache) and append a compact mechanical trailing ledger anchoring
+  baseline/best metrics, accepted checkpoints `v1..vN`, uncommitted files, and recent
+  unaccepted/reverted attempts.
 
 At phase boundaries, Eleos keeps the LLM's working context small without discarding the
 evidence needed for the next action. The selected branch receives a bounded, deduplicated
@@ -636,8 +615,6 @@ Use `/continue` to retry the same request or send new context for the retry.
 
 ```text
 --headless                    run without Textual
---flexible                    use the streamlined single-loop engineering mode with
-                              mechanical checkpoints, revert_edits, and trailing ledger
 --model MODEL                 Worker model routed through LiteLLM
 --observer-model MODEL        read-only Observer model (defaults to Worker model)
 --reasoning-effort EFFORT     Worker reasoning effort passed to the provider

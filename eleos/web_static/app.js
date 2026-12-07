@@ -264,6 +264,27 @@ function drawExploration(data, source) {
     if (e.time_s != null) line(d, e.time_s+' s');
     if (e.integration) line(d, treeLabels[e.integration] || e.integration);
   }
+  if (data.checkpoints?.length) {
+    const box = node(fragment, 'checkpoints', '已验证检查点 · '+data.checkpoints.length, true);
+    for (const cp of data.checkpoints) {
+      const sp = cp.speedup != null ? ' ('+cp.speedup+'x)' : '';
+      const tm = cp.time_s != null ? cp.time_s+' s'+sp : (cp.summary || 'accepted');
+      const item = node(box, 'cp-v'+cp.version, 'v'+cp.version+' · '+tm);
+      if (cp.files?.length) line(item, '文件　'+cp.files.join(', '));
+      if (cp.summary) line(item, cp.summary);
+    }
+  }
+  if (data.rejected?.length) {
+    const box = node(fragment, 'rejected', '未采纳 / 已回退尝试 · '+data.rejected.length);
+    for (let i = 0; i < data.rejected.length; i++) {
+      const r = data.rejected[i];
+      const tm = r.time_s != null ? r.time_s+' s · ' : '';
+      const label = 'after v'+(r.after_v ?? '?')+' · '+tm+(r.reverted ? '已回退' : (r.kind || 'rejected'));
+      const item = node(box, 'rej-'+i, label);
+      if (r.files?.length) line(item, '文件　'+r.files.join(', '));
+      if (r.reason) line(item, r.reason);
+    }
+  }
   const tree = data.tree;
   if (tree?.code_map.length) {
     const map = node(fragment, 'map', '代码结构 · '+tree.code_map.length+' 个定位点');

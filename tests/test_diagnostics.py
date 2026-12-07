@@ -138,18 +138,10 @@ class DiagnosticToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all("capabilities" in item for item in payload["tools"]))
             self.assertTrue(Path(payload["diagnostic_dir"]).is_dir())
 
-            strategy = {
-                tool["function"]["name"] for tool in get_tools_for_state("strategize")
+            tools = {
+                tool["function"]["name"] for tool in get_tools_for_state("agent")
             }
-            branch = {
-                tool["function"]["name"] for tool in get_tools_for_state("branch")
-            }
-            consolidate = {
-                tool["function"]["name"] for tool in get_tools_for_state("consolidate")
-            }
-            self.assertIn("run_diagnostic", strategy)
-            self.assertIn("run_diagnostic", branch)
-            self.assertNotIn("run_diagnostic", consolidate)
+            self.assertIn("run_diagnostic", tools)
 
     async def test_command_output_and_generated_files_are_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

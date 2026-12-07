@@ -103,11 +103,10 @@ def test_flexible_loop_refines_regression_commits_win_and_rolls_back_tail_edits(
             session_contract=contract,
             benchmark_runs=1,
             initial_baseline=RunResult("ok", "", 0, 50.0),
-            flexible_exploration=True,
         )
 
-        # Tool visibility check: flexible exposes revert_edits & run_shell, no legacy candidate tools.
-        flex_tools = {t["function"]["name"] for t in get_tools_for_state("flexible")}
+        # Tool visibility check: unified default toolset exposes revert_edits & run_shell, no legacy candidate tools.
+        flex_tools = {t["function"]["name"] for t in get_tools_for_state("agent")}
         assert {"edit_file", "create_file", "revert_edits", "run_shell", "run_target"} <= flex_tools
         assert "apply_candidate" not in flex_tools
 
@@ -151,9 +150,8 @@ def test_flexible_loop_refines_regression_commits_win_and_rolls_back_tail_edits(
         assert hot.read_text(encoding="utf-8") == "MODE = 'fast'\n"
         # Pre-existing user file untouched!
         assert untouched.read_text(encoding="utf-8") == "keep me\n"
-        # Checkpoint saved with flexible_exploration=True and best_time_s=25.0
+        # Checkpoint saved with best_time_s=25.0
         cp = agent._artifacts.read_checkpoint()
-        assert cp["config"]["flexible_exploration"] is True
         assert cp["agent"]["state"]["best_time_s"] == 25.0
 
     asyncio.run(scenario())
@@ -176,7 +174,6 @@ def test_flexible_trailing_ledger_tracks_checkpoints_dirty_files_reverts_and_res
             session_contract=contract,
             benchmark_runs=1,
             initial_baseline=RunResult("ok", "", 0, 60.0),
-            flexible_exploration=True,
         )
 
         async def fake_measure(repeat: int = 1) -> RunResult:
@@ -259,7 +256,6 @@ def test_flexible_trailing_ledger_tracks_checkpoints_dirty_files_reverts_and_res
             benchmark_runs=1,
             session_artifacts=agent._artifacts,
             resume_checkpoint=cp,
-            flexible_exploration=True,
         )
         resumed_ledger = resumed._build_flexible_status_ledger()
         assert "v1: 35.0000s (1.71x) [hot.py]" in resumed_ledger
