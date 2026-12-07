@@ -10,9 +10,8 @@
 <body>
 <header class="topbar">
   <div class="brand"><b class="mark">E</b><strong>Eleos</strong><span>优化工作台</span></div>
-  <div class="header-actions"><span id="connection-status">连接中…</span><button id="settings-open">连接与设置</button></div>
+  <div class="header-actions"><span id="connection-status">连接中…</span><button id="view-observer" aria-haspopup="dialog">询问 Observer</button><button id="settings-open">连接与设置</button></div>
 </header>
-<nav class="pane-tabs" aria-label="工作区切换"><button id="view-run" class="selected">运行现场</button><button id="view-observer">Observer</button></nav>
 <div id="notice" role="status" hidden></div>
 <main class="workspace">
   <aside class="launch panel">
@@ -29,7 +28,7 @@
           <p id="kit-status" class="hint">可直接使用 initialize-eleos 生成的 Baseline Kit。包中的脚本和数据保留在原路径。</p>
           <label for="objective">任务目标 <span class="optional">导入包后可留空</span></label>
           <textarea id="objective" rows="3" placeholder="例如：让这个工作负载快 2 倍，保持结果不变。"></textarea>
-          <details class="archives"><summary>继续已有会话</summary><div class="input-row"><select id="resume" aria-label="已有会话"><option value="">新建会话</option></select><button id="refresh-sessions" type="button">刷新</button></div><p class="hint">恢复时沿用归档契约和目标，不重新导入优化包。</p></details>
+          <details class="archives"><summary>继续已有会话</summary><div class="input-row"><select id="resume" aria-label="已有会话"><option value="">新建会话</option></select><button id="refresh-sessions" type="button">刷新</button></div><p class="hint">恢复时沿用归档契约和目标，使用连接设置中选定的模型和推理强度。</p></details>
         </section>
         <section class="step">
           <h2><i>2</i>连接模型</h2>
@@ -57,16 +56,20 @@
         <button id="copy-archive-path" type="button">复制目录路径</button>
         <button id="copy-diagnostics" type="button">复制诊断摘要</button>
       </div>
-      <p class="hint">如果 Init 在建立 Agent 前失败，日志也会保存在这里；可提供 transcript.jsonl 分析问题。</p>
     </div>
     <div class="metrics"><div><span>当前阶段</span><b id="phase">等待启动</b></div><div><span>已接受改动</span><b id="accepted">0</b></div><div><span>本次耗时</span><b id="elapsed">—</b></div></div>
     <div id="workflow" class="workflow">启动后，Init 会先验证任务是否具备执行条件。</div>
-    <section class="round-history" aria-labelledby="round-history-title">
+    <section class="round-history" aria-labelledby="exploration-title">
+      <div class="history-heading"><h3 id="exploration-title">探索树</h3><select id="exploration-archive" aria-label="查看探索记录"><option value="">当前任务</option></select></div>
+      <div id="exploration-tree" class="exploration-tree">等待代码结构梳理和方向规划。</div>
+    </section>
+    <details class="round-history rounds-detail"><summary>最近轮次</summary>
+    <div aria-labelledby="round-history-title">
       <div class="history-heading"><div><h3 id="round-history-title">轮次历史</h3><span>每轮目的、方向、结果和结论</span></div><span id="round-count" class="history-count"></span></div>
       <div id="round-history" class="round-history-list"><div class="empty-history">Agent 开始后，这里会显示每个诊断、优化或修复轮次。</div></div>
-    </section>
-    <div class="events-heading">详细事件日志</div>
-    <div id="events" class="events" aria-label="Agent 运行日志"><div class="empty"><span class="empty-symbol">→</span><h3>下一次改进，从这里开始</h3><p>左侧完成三步即可启动。<br>预检和执行进度会实时显示在这里。</p></div></div>
+    </div></details>
+    <h3 class="events-heading">最新日志</h3>
+    <div id="events" class="events" aria-label="Agent 运行日志"></div>
     <div class="run-controls"><button id="retry" disabled>重试连接</button><button id="reject" disabled>放弃当前方向</button><button id="finish" disabled>完成会话</button><button id="stop" class="danger" disabled>停止</button><button id="new-session" disabled>新建</button></div>
     <form id="context-form" class="composer"><label for="message">补充给 Agent</label><div class="input-row"><textarea id="message" rows="2" placeholder="补充要求或证据；在下一次模型请求生效。"></textarea><button id="send" type="submit" disabled>发送</button></div></form>
   </section>
@@ -74,7 +77,7 @@
   <aside class="observer panel">
     <div class="panel-title"><h2>Observer</h2><span class="readonly">只读观察</span></div>
     <p class="observer-intro">独立解释运行过程，不改变 Agent 的工作方向。</p>
-    <div id="observer-events" class="events" aria-label="Observer 对话"><div class="empty"><span class="empty-symbol">◌</span><h3>随时理解进展</h3><p>会话建立后，可以询问：<br>“刚才为什么放弃这个方向？”<br>“目前已经验证了什么？”</p></div></div>
+    <div id="observer-events" class="events" aria-label="Observer 对话"></div>
     <form id="observer-form" class="composer"><label for="observer-message">询问 Observer</label><textarea id="observer-message" rows="3" placeholder="预检通过、Agent 建立会话后可提问。"></textarea><button id="ask" type="submit" class="wide" disabled>提问</button></form>
   </aside>
 </main>

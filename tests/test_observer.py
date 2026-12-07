@@ -4,10 +4,9 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from eleos.app import EleosApp
-from eleos.core.agent import Agent, BranchResult
 from eleos.core.observer import Observer
 from eleos.core.session_artifacts import SessionArtifacts
 from eleos.core.transcript import TranscriptRecorder
@@ -167,85 +166,6 @@ class ObserverEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Complete direction summary index", supplied)
             self.assertIn("#1 [rejected]: attempt summary 1", supplied)
             self.assertIn("#25 [rejected]: attempt summary 25", supplied)
-
-    async def test_direction_summary_uses_an_isolated_bounded_request(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            observer, _transcript, events = self._observer(Path(directory))
-            observer._llm.complete = AsyncMock(return_value=CompletionResult(
-                content=(
-                    "SUMMARY: Tried CUDA unity with generated sources excluded; "
-                    "the clean build passed and improved 12%, so retain this mechanism."
-                ),
-            ))
-            queue = events.subscribe()
-
-            summary = await observer.summarize_direction(
-                direction="Enable bounded CUDA unity compilation",
-                outcome="accepted",
-                description="Clean build passed with a 12% improvement.",
-                time_s=88.0,
-            )
-
-            self.assertIsNotNone(summary)
-            self.assertFalse(summary.startswith("SUMMARY:"))
-            messages = observer._llm.complete.await_args.kwargs["messages"]
-            self.assertEqual(len(messages), 2)
-            self.assertIn("Enable bounded CUDA unity", messages[1]["content"])
-            self.assertNotIn("Recent session evidence", messages[1]["content"])
-            event = await queue.get()
-            self.assertEqual(event.payload.role, "observer")
-            self.assertTrue(event.payload.text.startswith("Direction summary:"))
-
-
-class ObserverLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_branch_observer_nodes_run_outside_source_transaction(self) -> None:
-        agent = object.__new__(Agent)
-        transaction = MagicMock()
-        transaction.in_branch = False
-        transaction.branch_provenance.return_value = None
-        transaction.begin_branch.side_effect = lambda _name: setattr(
-            transaction, "in_branch", True
-        )
-        transaction.end_branch.side_effect = lambda: setattr(
-            transaction, "in_branch", False
-        )
-        agent._source_manager = transaction
-        agent._artifacts = None
-        agent._ensure_control_state = MagicMock()
-        agent._log = AsyncMock()
-        agent._active_direction = None
-        agent._direction_rejection_reason = ""
-        agent._direction_reject_event = asyncio.Event()
-        nodes: list[str] = []
-
-        async def explain(node: str, _summary: str) -> None:
-            self.assertFalse(transaction.in_branch)
-            nodes.append(node)
-
-        agent._observer = MagicMock()
-        agent._observer.explain = explain
-        agent._run_active_branch = AsyncMock(return_value=BranchResult(
-            direction="inspect shutdown ordering",
-            success=False,
-            description="not reproduced",
-            outcome="falsified",
-        ))
-
-        await Agent._run_branch(agent, "inspect shutdown ordering", 4)
-
-        self.assertEqual(nodes, ["branch_enter", "branch_leave"])
-        self.assertFalse(transaction.in_branch)
-
-    async def test_observer_failure_is_nonfatal_to_worker(self) -> None:
-        agent = object.__new__(Agent)
-        agent._observer = MagicMock()
-        agent._observer.explain = AsyncMock(side_effect=RuntimeError("offline"))
-        agent._log = AsyncMock()
-
-        await Agent._observe_lifecycle(agent, "strategy_result", "selected x")
-
-        agent._log.assert_awaited_once()
-
 
 class ObserverTUIRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_app_routes_worker_and_observer_to_separate_dialogs(self) -> None:

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import os
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -13,12 +16,11 @@ from typing import Any, Callable
 from eleos.cache import InterProcessFileLock, PersistentCache
 
 
-_LLM_REQUEST_SCHEMA = 7
+_LLM_REQUEST_SCHEMA = 8
 _DEFAULT_REQUEST_TIMEOUT_S = 180.0
 _DEFAULT_TOTAL_TIMEOUT_S = 1_800.0
 _DEFAULT_RECONNECT_INITIAL_S = 1.0
 _DEFAULT_RECONNECT_MAX_S = 30.0
-_DEFAULT_RECONNECT_ATTEMPTS = 3
 _FIRST_CHUNK_TIMEOUT_MULTIPLIER = 1.5
 _PROVIDER_IDENTITY_ENV = (
     "OPENAI_API_BASE",
@@ -132,7 +134,13 @@ def is_transient_provider_error(error: BaseException) -> bool:
     for item in _error_chain(error):
         status = _status_code(item)
         if status is not None:
-            return status in {408, 425, 429} or 500 <= status <= 599
+            if status == 429:
+                detail = f"{getattr(item, 'code', '')} {item}".lower()
+                return not any(
+                    code in detail
+                    for code in ("insufficient_quota", "billing_hard_limit_reached")
+                )
+            return status in {408, 425} or 500 <= status <= 599
         if isinstance(item, (ConnectionError, TimeoutError, OSError)):
             return True
         name = type(item).__name__.lower()
@@ -156,6 +164,26 @@ def is_transient_provider_error(error: BaseException) -> bool:
     return False
 
 
+def is_unsupported_prompt_cache_breakpoint(error: BaseException) -> bool:
+    """Recognize endpoints that reject OpenAI explicit cache breakpoints.
+
+    Some OpenAI-compatible gateways mention ``prompt_cache_breakpoint``
+    explicitly while others collapse rejected request-shape extensions into a
+    generic HTTP 400 / BadRequestError (for example ``Upstream request
+    failed``). Retrying once without explicit breakpoints preserves
+    compatibility while still surfacing genuine 400 errors on the retry.
+    """
+    for item in _error_chain(error):
+        text = str(item).lower()
+        if "prompt_cache_breakpoint" in text and any(
+            marker in text for marker in ("unsupported", "not support", "不支持")
+        ):
+            return True
+        if _status_code(item) == 400 or "badrequest" in type(item).__name__.lower():
+            return True
+    return False
+
+
 def _positive_env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, str(default))
     try:
@@ -167,8 +195,10 @@ def _positive_env_float(name: str, default: float) -> float:
     return value
 
 
-def _positive_env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, str(default))
+def _positive_env_int(name: str, default: int | None) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
     try:
         value = int(raw)
     except ValueError as error:
@@ -176,6 +206,48 @@ def _positive_env_int(name: str, default: int) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be positive")
     return value
+
+
+def _openai_prompt_cache_request(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    *,
+    explicit_breakpoints: bool = True,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Translate Eleos cache breakpoints to the OpenAI Chat Completions shape."""
+    if not model.startswith(("openai/gpt-5.6", "openai/gpt-6")):
+        return messages, None
+
+    provider_messages = deepcopy(messages)
+    first_breakpoint: str | None = None
+    found_breakpoint = False
+    for message in provider_messages:
+        if message.pop("cache_control", None) is None:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if first_breakpoint is None:
+            first_breakpoint = content
+        if explicit_breakpoints:
+            message["content"] = [{
+                "type": "text",
+                "text": content,
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            }]
+        found_breakpoint = True
+
+    if not found_breakpoint or first_breakpoint is None:
+        return provider_messages, None
+
+    key_material = json.dumps({
+        "model": model,
+        "prefix": first_breakpoint,
+        "tools": tools or [],
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+    return provider_messages, cache_key
 
 
 class CachedLLMClient:
@@ -192,8 +264,10 @@ class CachedLLMClient:
         first_chunk_timeout_callback: Callable[[float], None] | None = None,
         request_callback: Callable[[ProviderRequestProgress], None] | None = None,
         stream_callback: Callable[[ProviderStreamProgress], None] | None = None,
+        default_reconnect_attempts: int | None = None,
     ) -> None:
         self.cache = PersistentCache(project_dir / ".eleos" / "cache", enabled=enabled)
+        self._openai_explicit_cache_breakpoints: bool | None = None
         if request_timeout_s is None:
             raw_timeout = os.environ.get(
                 "ELEOS_LLM_TIMEOUT_S", str(_DEFAULT_REQUEST_TIMEOUT_S)
@@ -235,7 +309,7 @@ class CachedLLMClient:
             )
         self.reconnect_callback = reconnect_callback
         self.reconnect_attempts = _positive_env_int(
-            "ELEOS_LLM_RECONNECT_ATTEMPTS", _DEFAULT_RECONNECT_ATTEMPTS
+            "ELEOS_LLM_RECONNECT_ATTEMPTS", default_reconnect_attempts
         )
 
     async def complete(
@@ -252,10 +326,17 @@ class CachedLLMClient:
             reasoning_effort = reasoning_effort.strip()
             if not reasoning_effort:
                 raise ValueError("reasoning_effort cannot be empty")
+        explicit_breakpoints = self._openai_explicit_cache_breakpoints is not False
+        provider_messages, prompt_cache_key = _openai_prompt_cache_request(
+            model,
+            messages,
+            tools,
+            explicit_breakpoints=explicit_breakpoints,
+        )
         material = {
             "request_schema": _LLM_REQUEST_SCHEMA,
             "model": model,
-            "messages": messages,
+            "messages": provider_messages,
             "tools": tools or [],
             "temperature": temperature,
             "drop_params": drop_params,
@@ -285,7 +366,7 @@ class CachedLLMClient:
 
             provider_request = {
                 "model": model,
-                "messages": messages,
+                "messages": provider_messages,
                 # Preserve an explicit empty tool list. Anthropic-compatible
                 # providers require the `tools` field after tool use.
                 "tools": tools,
@@ -297,10 +378,18 @@ class CachedLLMClient:
                 # Some compatible providers ignore LiteLLM's top-level stream flag.
                 "extra_body": {"stream": True},
             }
+            if prompt_cache_key is not None:
+                provider_request["prompt_cache_key"] = prompt_cache_key
+            if prompt_cache_key is not None and explicit_breakpoints:
+                provider_request["prompt_cache_options"] = {"mode": "implicit"}
             if reasoning_effort is not None:
                 provider_request["reasoning_effort"] = reasoning_effort
+                # LiteLLM drops top-level reasoning_effort for unknown compatible
+                # model IDs when drop_params=True; mirror it in extra_body too.
+                provider_request["extra_body"]["reasoning_effort"] = reasoning_effort
 
             reconnects = 0
+            retried_without_breakpoints = False
             while True:
                 try:
                     provider_request["timeout"] = self.first_chunk_timeout_s
@@ -308,10 +397,28 @@ class CachedLLMClient:
                         provider_request,
                         attempt=reconnects + 1,
                     )
+                    if retried_without_breakpoints:
+                        self._openai_explicit_cache_breakpoints = False
                     break
                 except asyncio.CancelledError:
                     raise
                 except BaseException as error:
+                    if (
+                        explicit_breakpoints
+                        and prompt_cache_key is not None
+                        and is_unsupported_prompt_cache_breakpoint(error)
+                    ):
+                        retried_without_breakpoints = True
+                        explicit_breakpoints = False
+                        provider_messages, _ = _openai_prompt_cache_request(
+                            model,
+                            messages,
+                            tools,
+                            explicit_breakpoints=False,
+                        )
+                        provider_request["messages"] = provider_messages
+                        provider_request.pop("prompt_cache_options", None)
+                        continue
                     if not is_transient_provider_error(error):
                         raise
                     next_first_chunk_timeout_s = None
@@ -319,7 +426,10 @@ class CachedLLMClient:
                         self._increase_first_chunk_timeout()
                         next_first_chunk_timeout_s = self.first_chunk_timeout_s
                     reconnects += 1
-                    if reconnects >= self.reconnect_attempts:
+                    if (
+                        self.reconnect_attempts is not None
+                        and reconnects >= self.reconnect_attempts
+                    ):
                         raise ProviderUnavailableError(
                             self.reconnect_attempts, error
                         ) from error

@@ -1,4 +1,4 @@
-"""Read-only session observer backed by a separate LLM request stream."""
+"""Read-only answers to user questions about session evidence."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ must not invent session facts. If the supplied evidence does not support a factu
 answer, say that the current session logs do not contain enough relevant evidence."""
 
 class Observer:
-    """Interpret lifecycle summaries and answer questions from bounded logs only."""
+    """Answer explicit user queries through a separate LLM request stream."""
 
     def __init__(
         self,
@@ -42,62 +42,14 @@ class Observer:
         self._events = events
         self._transcript = transcript
         self._transcript_path = transcript.path
-        self._llm = CachedLLMClient(project_dir, enabled=cache_enabled)
+        self._llm = CachedLLMClient(
+            project_dir, enabled=cache_enabled, default_reconnect_attempts=3
+        )
 
     @property
     def cache_stats(self):
         """Expose Observer cache counters for the session cache report."""
         return self._llm.cache.stats
-
-    async def explain(self, node: str, summary: str) -> str | None:
-        """Explain one fixed lifecycle node without affecting Worker execution."""
-        evidence = self._recent_evidence()
-        prompt = (
-            f"Lifecycle node: {node}\n\n"
-            f"Harness summary:\n{summary.strip()}\n\n"
-            f"Recent session evidence:\n{evidence or '(none)'}\n\n"
-            "Explain what this transition/result means to the user."
-        )
-        return await self._complete("lifecycle", prompt, node=node)
-
-    async def summarize_direction(
-        self,
-        *,
-        direction: str,
-        outcome: str,
-        description: str,
-        time_s: float | None,
-    ) -> str | None:
-        """Compress one completed direction into durable strategy memory."""
-        timing = f"{time_s:.4f}s" if time_s is not None else "not measured"
-        prompt = (
-            "Summarize this completed Eleos direction for the next strategy decision.\n\n"
-            f"Direction:\n{direction.strip()}\n\n"
-            f"Mechanical outcome: {outcome}\n"
-            f"Timing: {timing}\n"
-            f"Recorded result:\n{description.strip() or '(none)'}\n\n"
-            "Return exactly one line beginning with SUMMARY:. After the marker, write "
-            "roughly 100 characters (prefer 80-140) in the language used by the "
-            "direction/result. Include the attempted idea, decisive evidence or result, "
-            "and the consequence for future strategy. Do not add advice unsupported by "
-            "the supplied evidence, markdown, or hidden reasoning."
-        )
-        text = await self._complete(
-            "direction_summary",
-            prompt,
-            emit=False,
-            outcome=outcome,
-        )
-        if not text:
-            return None
-        summary = re.sub(r"^\s*SUMMARY\s*:\s*", "", text, flags=re.IGNORECASE)
-        summary = " ".join(summary.split())
-        if len(summary) > 180:
-            summary = summary[:177].rstrip() + "..."
-        if not summary:
-            return None
-        await self._emit(f"Direction summary: {summary}")
-        return summary
 
     async def answer(self, question: str) -> str:
         """Answer every user query through the read-only Observer conversation."""
@@ -111,35 +63,25 @@ class Observer:
             "Answer the question from this evidence only. Cite concrete recorded events "
             "or results when useful."
         )
-        answer = await self._complete("query", prompt, question=question)
-        return answer or "Observer could not complete the requested log interpretation."
-
-    async def _complete(
-        self,
-        request_kind: str,
-        prompt: str,
-        *,
-        emit: bool = True,
-        **metadata: Any,
-    ) -> str | None:
-        self._record("observer_request", {
+        messages = [
+            {"role": "system", "content": _OBSERVER_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        query = {
             "actor": "observer",
-            "request_kind": request_kind,
+            "request_kind": "query",
+            "question": question,
+        }
+        self._record("observer_request", {
+            **query,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
-            "messages": [
-                {"role": "system", "content": _OBSERVER_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            **metadata,
+            "messages": messages,
         })
         try:
             result = await self._llm.complete(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": _OBSERVER_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=messages,
                 tools=[],
                 temperature=0.0,
                 reasoning_effort=self.reasoning_effort,
@@ -150,25 +92,20 @@ class Observer:
         except Exception as error:
             detail = redact_sensitive_text(f"{type(error).__name__}: {error}")[:1000]
             self._record("observer_response", {
-                "actor": "observer",
-                "request_kind": request_kind,
+                **query,
                 "outcome": "error",
                 "error": detail,
-                **metadata,
             })
             await self._emit(f"Observer unavailable: {detail}")
-            return None
+            return "Observer could not complete the requested log interpretation."
         self._record("observer_response", {
-            "actor": "observer",
-            "request_kind": request_kind,
+            **query,
             "outcome": "answered",
             "text": text,
             "usage": result.usage,
             "cache_hit": result.cache_hit,
-            **metadata,
         })
-        if emit:
-            await self._emit(text)
+        await self._emit(text)
         return text
 
     async def _emit(self, text: str) -> None:
@@ -179,14 +116,6 @@ class Observer:
 
     def _record(self, event_type: str, payload: dict[str, Any]) -> None:
         self._transcript.record(event_type, {"ts": time.time(), **payload})
-
-    def _recent_evidence(self, *, max_events: int = 12, max_chars: int = 10_000) -> str:
-        rendered = [
-            self._render_event(event)
-            for event in self._read_events()
-            if not str(event.get("type", "")).startswith("observer_")
-        ]
-        return self._bounded_join([item for item in rendered if item], max_events, max_chars)
 
     def _query_evidence(
         self, question: str, *, max_events: int = 10, max_chars: int = 12_000

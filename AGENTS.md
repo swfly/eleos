@@ -145,22 +145,30 @@ cannot be represented reliably as one argv element; it does not enable an implic
 - Diagnosis is a first-class non-candidate branch outcome. Read-only investigation or
   transactionally rolled-back instrumentation may produce durable decision evidence
   without invoking candidate measurement. It can never be accepted as an optimization.
+- An optimization session may promote an active diagnosis to a candidate in the same
+  transaction. A source A/B uses the normal edit, verification, and consolidation path.
+  Phase-local tool visibility and an unimplemented candidate are internal next steps.
+- Checked diagnostic experiments declare an executable probe and dependent steps.
+  The current probe must satisfy at least one runtime output or freshness check before
+  dependent commands can start. Failed steps and skipped work are mechanical evidence
+  regardless of the model's branch label. A diagnostic decision and its evidence feed
+  the next strategy request without changing the session acceptance contract.
 - Mechanical failures preserve the model's bounded diagnosis plus exact phase, exit,
   timeout, and stderr evidence in the hypothesis ledger. Retrying an equivalent
   implementation requires new evidence that predicts a materially different result.
 - Consolidation lessons feed the next strategy request.
 - Phase-local LLM/tool history is compacted after strategy and consolidation; the full
   unmodified event stream remains in the transcript for auditability.
-- Strategy compaction carries a bounded, deduplicated working set of exact read-only
-  tool evidence into the selected branch and across safe-boundary checkpoints. Rejected
-  transactional work returns to that pre-branch evidence; committing a new source
-  baseline invalidates it so stale file observations cannot masquerade as current state.
-- Every completed direction receives a bounded semantic summary from an isolated
-  Observer request containing only that direction and its mechanical outcome. Every
-  repeated strategy prompt contains the complete per-session summary index plus bounded
-  recent hypothesis details and integration lessons. Complete detailed experiment
-  history remains durable and is retrieved through generic hypothesis search/inspection
-  tools rather than copied into every provider request.
+- Strategy compaction carries a bounded, deduplicated working set of exact discovery
+  evidence into the selected branch and across safe-boundary checkpoints. Branches
+  using only discovery tools can carry those results back into strategy. Rejected
+  edited branches return to their pre-branch evidence. A committed source baseline
+  invalidates old observations.
+- The harness records a bounded summary of the outcome for every completed direction.
+  Every repeated strategy prompt contains the complete per-session summary index plus
+  bounded recent hypothesis details and integration lessons. Complete detailed
+  experiment history remains durable and is retrieved through generic hypothesis
+  search/inspection tools rather than copied into every provider request.
 - A malformed or tool-shaped strategy response receives explicit structural feedback
   with its tools still available; it must not be interpreted as an empty strategy.
 
@@ -174,11 +182,21 @@ cannot be represented reliably as one argv element; it does not enable an implic
   submission, disable tools, reject work, or terminate the session.
 - Init uses bounded evidence compaction to control prompt size while the full tool
   history remains in the session transcript for auditability.
+- After preflight the Worker maps the workload architecture against real source
+  locations and proposes mechanisms with distinct observable predictions. Each direction
+  owns persistent method sessions and each method owns controlled variant experiments.
+  The harness selects the first open direction in plan order. Closure requires a completed
+  local experiment and may also cite evidence explicitly linked from other directions.
+  Repeated tool observations can return a stalled branch to planning with an inconclusive
+  outcome. Retire repeatedly stalled methods and record unresolved directions honestly.
+  The source experiment retains its control and outcome.
+  Safe-boundary checkpoints own this tree and its selected direction.
+  Later work inherits the code map and checks changed file anchors before relying on them.
 - Strategy, branch, consolidation, and the outer Agent workflow have no request,
-  hypothesis, retry, or phase-count budgets. Work stops only when the objective is
-  mechanically verified, the user stops it, or a concrete unavailable external
-  condition is recorded as the blocker. User-specified time or cost limits may add an
-  explicit independent budget.
+  hypothesis, retry, or phase-count budgets. Optimization continues through the planned
+  directions, including after meeting the performance target. A verified repair, user
+  stop, or concrete unavailable external condition can terminate work. User-specified
+  time or cost limits may add an explicit independent budget.
 - A branch-level `blocked` result ends only that direction and becomes evidence for the
   next strategy request. Only strategy may declare the session globally blocked after
   considering the retained evidence and remaining alternatives.
@@ -186,10 +204,11 @@ cannot be represented reliably as one argv element; it does not enable an implic
   between-chunk inactivity timeout (`ELEOS_LLM_TIMEOUT_S`, default 180s) plus a hard
   total timeout (`ELEOS_LLM_TOTAL_TIMEOUT_S`, default 1800s).
   Transient transport, timeout, throttling, and 5xx failures reconnect with capped
-  exponential backoff for one small automatic burst (three calls by default). If that
-  burst fails, the live workflow pauses without ending its branch or session and waits
-  for user input to retry; deterministic request/authentication failures return
-  immediately.
+  exponential backoff. Init and Worker retry the current request until success or
+  cancellation by default. Observer queries default to three attempts. An explicit positive
+  `ELEOS_LLM_RECONNECT_ATTEMPTS` caps attempts for all roles and preserves the live
+  workflow's manual retry at that limit. Deterministic request and authentication
+  failures return immediately from the client.
 - Agent state is checkpointed only at transaction-free strategy boundaries. Session
   archives are enumerable and resumable by stable ID; resume reopens the same archive,
   appends lifecycle/transcript events, and never reconstructs executable state by
@@ -210,12 +229,10 @@ cannot be represented reliably as one argv element; it does not enable an implic
   may finish, but the stale contract handoff must not proceed until Init has shown the
   new context to the LLM. Explicit controls such as `/reject` remain separate and may
   cancel the active transactional direction.
-- Observer is a read-only second LLM with request conversations separate from the Worker
-  trunk. It may interpret bounded session evidence at fixed lifecycle nodes, answer
-  explicit user log queries, and summarize one completed direction from its supplied
-  mechanical outcome. Only those bounded direction summaries may feed later Worker
-  strategy memory; Observer has no project tools or execution/acceptance authority, and
-  its conversation history never enters Worker context.
+- Observer is a read-only second LLM that runs only on explicit user queries. Its
+  conversation is separate from the Worker trunk. It has no project tools or
+  execution/acceptance authority, and its answers and conversation history never enter
+  Worker context.
 - Every non-empty Observer query invokes the Observer LLM. Each request receives the
   complete direction-summary index, recent Observer query turns, bounded recent session
   evidence, and focused older evidence when available. Retrieval controls context size
@@ -234,7 +251,7 @@ cannot be represented reliably as one argv element; it does not enable an implic
 | Runtime | `eleos/projects/runtime.py` | Commands, observations, generic assertions |
 | Policy | `eleos/core/agent.py` | Optimization/repair state machine and acceptance |
 | User input | `eleos/core/user_input.py` | Session mailbox shared across phases |
-| Observer | `eleos/core/observer.py` | Read-only lifecycle interpretation and log queries |
+| Observer | `eleos/core/observer.py` | Read-only answers to user queries about session evidence |
 | Tools | `eleos/core/tools.py` | LLM tool schemas and generic dispatch |
 | Provenance | `eleos/core/session_artifacts.py` | Durable session evidence |
 

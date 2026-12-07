@@ -12,11 +12,13 @@ import copy
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from eleos.core.conversation import Conversation, Message, ToolCall
+from eleos.core.conversation import Conversation, RUNTIME_CONTEXT_PREFIX, ToolCall
 from eleos.core.constraints import normalize_constraints
+from eleos.core.branch_progress import BranchProgress, PlanningProgress
+from eleos.core.exploration import Exploration, INITIAL_PLAN, PLANNING_PROTOCOL
 from eleos.core.benchmark import (
     BenchmarkComparison,
     BenchmarkGate,
@@ -37,6 +39,8 @@ from eleos.core.objective import parse_objective
 from eleos.core.prompts import (
     build_branch_message,
     build_fix_message,
+    build_flexible_kickoff_message,
+    build_flexible_system_prompt,
     build_strategize_message,
     build_system_prompt,
 )
@@ -55,7 +59,6 @@ from eleos.llm import (
     ProviderReconnect,
     ProviderRequestProgress,
     ProviderStreamProgress,
-    ProviderUnavailableError,
 )
 from eleos.messages import (
     AgentState,
@@ -80,6 +83,26 @@ _LLM_TIMEOUT_STATE_ARTIFACT = "llm-timeout-state.json"
 from eleos.verifier.checker import Checker
 
 _NON_CANDIDATE_OUTCOMES = {"diagnosed", "falsified", "blocked"}
+_DIAGNOSTIC_DIRECTION = re.compile(r"^Kind:\s*diagnose\b", re.IGNORECASE)
+_STRATEGY_HEADER = re.compile(
+    r"^[ \t]*(?:\*\*)?(DIRECTIONS|BLOCKED|UNREACHABLE):(?:\*\*)?[ \t]*", re.MULTILINE
+)
+_CANDIDATE_TOOLS = {"edit_file", "create_file", "run_target"}
+_DISCOVERY_TOOLS = frozenset({"read_file", "list_files", "search"})
+_WORKING_EVIDENCE_CHARS = 120_000
+
+
+def _candidate_step_reported_as_blocker(reason: str) -> bool:
+    """Recover explicit reports of phase-local tools or an unimplemented candidate."""
+    tool = r"\b(?:edit_file|create_file|run_target)\b(?:\(\))?"
+    text = " ".join(reason.lower().replace("`", "").split())
+    return bool(re.search(
+        rf"{tool}\s+(?:(?:is|are|was|were)\s+)?(?:not (?:exposed|available|provided|accessible)|unavailable|hidden)"
+        rf"|(?:exposes? neither|does not (?:expose|provide)|no access to)\s+(?:the\s+)?{tool}"
+        r"|(?:without first (?:implementing|applying)|must first (?:implement|apply)) "
+        r"(?:the |a |this )candidate\b",
+        text,
+    ))
 
 
 @dataclass
@@ -101,6 +124,7 @@ class BranchResult:
     outcome: str = "inconclusive"
     blocked_reason: str = ""
     blocker_fingerprint: str = ""
+    next_action: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +135,82 @@ class CandidateMeasurement:
     reference_result: RunResult
     candidate_result: RunResult
     observations: tuple[dict, ...]
+
+
+@dataclass
+class DirectionWork:
+    """Accumulate one strategy and branch interval from its actual events."""
+
+    worker_requests: int = 0
+    exact_cache_hits: int = 0
+    input_tokens: int = 0
+    uncached_input_tokens: int = 0
+    output_tokens: int = 0
+    responses_without_usage: int = 0
+    diagnostic_wall_time_s: float = 0.0
+    shell_wall_time_s: float = 0.0
+    skipped_steps: int = 0
+    run_target_calls: int = 0
+    execution_logs: list[str] = field(default_factory=list)
+    diagnostics: list[dict] = field(default_factory=list)
+    last_failed_target: dict | None = None
+
+    def record_response(self, usage: dict | None, cache_hit: bool) -> None:
+        if cache_hit:
+            self.exact_cache_hits += 1
+        elif usage and "prompt_tokens" in usage and "completion_tokens" in usage:
+            cached = usage.get("cached_prompt_tokens", usage.get("cache_read_input_tokens", 0))
+            self.input_tokens += usage["prompt_tokens"]
+            self.uncached_input_tokens += max(0, usage["prompt_tokens"] - cached)
+            self.output_tokens += usage["completion_tokens"]
+        else:
+            self.responses_without_usage += 1
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    def record_tool(self, name: str, result: str) -> None:
+        if name not in {"run_target", "run_shell", "run_diagnostic"} or result.startswith("Error:"):
+            return
+        try:
+            data = json.loads(result)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+        log = data.get("full_output", {}).get("execution")
+        if log:
+            self.execution_logs.append(log)
+        if name == "run_target" and data.get("verification_passed") is False:
+            stderr = " ".join(str(data.get("stderr") or "").split())
+            self.last_failed_target = {
+                "phase": data.get("failure_phase") or "verification",
+                "exit_code": data.get("exit_code"),
+                "timed_out": bool(data.get("timed_out")),
+                "stderr_tail": redact_sensitive_text(stderr[-600:]),
+                "execution_log": log,
+            }
+        elif name == "run_shell":
+            self.shell_wall_time_s += data.get("wall_time_s", 0.0)
+        elif name == "run_diagnostic" and "probe" in data:
+            self.diagnostics.append(data)
+            for step in (data["probe"], *data["steps"]):
+                self.diagnostic_wall_time_s += step["wall_time_s"]
+                self.skipped_steps += step["status"] == "skipped"
+        elif name == "run_diagnostic":
+            self.diagnostic_wall_time_s += data.get("wall_time_s", 0.0)
+
+    def summary(self, result: BranchResult) -> dict:
+        stats = {key: value for key, value in vars(self).items() if key != "diagnostics"}
+        stats["total_tokens"] = self.total_tokens
+        measured = result.time_s is not None
+        stats["valid_candidates"] = int(measured)
+        if measured:
+            stats["measurement_status"] = "accepted" if result.success else "measured_and_rejected"
+        else:
+            stats["measurement_status"] = "no_valid_measurement" if self.run_target_calls else "not_attempted"
+        return stats
 
 
 class _DirectionRejected(Exception):
@@ -209,7 +309,9 @@ class Agent:
         user_input: UserInputMailbox | None = None,
         observer_model: str | None = None,
         observer_reasoning_effort: str | None = None,
+        flexible_exploration: bool = False,
     ) -> None:
+        self._flexible_exploration = bool(flexible_exploration)
         self._project_dir = (project_dir or Path.cwd()).resolve()
         self._config = AgentConfig(
             model=model,
@@ -230,6 +332,9 @@ class Agent:
         self._measurement_repeat = 1
         self._trial_timeout_s = 0.0
         self._hypothesis_history: list[str] = []
+        self._flexible_accepted_ledger: list[dict[str, Any]] = []
+        self._flexible_rejected_ledger: list[dict[str, Any]] = []
+        self._flexible_unaccepted_since_commit: int = 0
         self._integration_lessons: list[str] = []
         self._hypothesis_sequence = 0
         self._candidate_sequence = 0
@@ -249,6 +354,7 @@ class Agent:
             constraints = session_contract.constraints
             execution_plan = session_contract.plan
         self._session_contract = session_contract
+        self._exploration = Exploration() if session_contract is not None else None
         self._session_goal = (
             session_contract.goal
             if session_contract is not None else SessionGoal.OPTIMIZE
@@ -504,6 +610,14 @@ class Agent:
             minimum_improvement=self._config.minimum_improvement,
         )
 
+    def _model_settings(self) -> dict:
+        return {
+            "model": self._config.model,
+            "reasoning_effort": self._config.reasoning_effort,
+            "observer_model": self._observer.model,
+            "observer_reasoning_effort": self._observer.reasoning_effort,
+        }
+
     def _checkpoint_payload(self) -> dict:
         if self._session_contract is None:
             raise RuntimeError("Cannot checkpoint an Agent without a SessionContract")
@@ -513,14 +627,12 @@ class Agent:
             "project_root": str(self._project_dir),
             "phase": "ready_for_strategy",
             "config": {
-                "model": self._config.model,
-                "reasoning_effort": self._config.reasoning_effort,
-                "observer_model": self._observer.model,
-                "observer_reasoning_effort": self._observer.reasoning_effort,
+                **self._model_settings(),
                 "cache_enabled": self._runtime.cache.enabled,
                 "benchmark_runs": self._config.benchmark_runs,
                 "minimum_improvement": self._config.minimum_improvement,
                 "trial_timeout_s": self._config.trial_timeout_s,
+                "flexible_exploration": self._flexible_exploration,
                 "contract": self._session_contract.as_dict(),
             },
             "agent": {
@@ -535,8 +647,14 @@ class Agent:
                 "measurement_repeat": self._measurement_repeat,
                 "locked_trial_timeout_s": self._trial_timeout_s,
                 "hypothesis_history": list(self._hypothesis_history),
+                "flexible_accepted_ledger": list(getattr(self, "_flexible_accepted_ledger", [])),
+                "flexible_rejected_ledger": list(getattr(self, "_flexible_rejected_ledger", [])),
+                "flexible_unaccepted_since_commit": int(
+                    getattr(self, "_flexible_unaccepted_since_commit", 0)
+                ),
                 "integration_lessons": list(self._integration_lessons),
                 "hypothesis_sequence": self._hypothesis_sequence,
+                "exploration": self._exploration.snapshot() if self._exploration else None,
                 "candidate_sequence": self._candidate_sequence,
                 "pending_hypothesis": self._pending_hypothesis_checkpoint,
                 "blocked_reason": self._blocked_reason,
@@ -564,6 +682,12 @@ class Agent:
         if getattr(self._source_manager, "_in_branch", False):
             raise RuntimeError("Refusing to checkpoint while a source transaction is active")
         self._artifacts.write_json("checkpoint.json", self._checkpoint_payload())
+        if self._exploration and self._exploration.map_dirty:
+            self._artifacts.write_json("code-map.json", {
+                "overview": self._exploration.overview,
+                "entries": [asdict(entry) for entry in self._exploration.code_map],
+            })
+            self._exploration.map_dirty = False
         self._log_transcript("checkpoint", {
             "actor": "harness",
             "phase": "ready_for_strategy",
@@ -614,8 +738,30 @@ class Agent:
         self._executor.set_measurement_repeat(self._measurement_repeat)
         self._runtime.set_trial_timeout(self._trial_timeout_s)
         self._hypothesis_history = list(saved.get("hypothesis_history", []))
+        self._flexible_accepted_ledger = [
+            dict(item)
+            for item in saved.get("flexible_accepted_ledger", [])
+            if isinstance(item, dict)
+        ]
+        self._flexible_rejected_ledger = [
+            dict(item)
+            for item in saved.get("flexible_rejected_ledger", [])
+            if isinstance(item, dict)
+        ][-12:]
+        self._flexible_unaccepted_since_commit = int(
+            saved.get("flexible_unaccepted_since_commit", 0)
+        )
         self._integration_lessons = list(saved.get("integration_lessons", []))
         self._hypothesis_sequence = int(saved.get("hypothesis_sequence", 0))
+        tree = saved.get("exploration")
+        self._exploration = Exploration.restore(tree) if tree is not None else Exploration(
+            legacy_through=self._hypothesis_sequence
+        )
+        if self._exploration.finished and saved.get("blocked_reason"):
+            for node in self._exploration.directions:
+                if node.status == "blocked":
+                    node.status = "open"
+            self._exploration.revision += 1
         self._candidate_sequence = int(saved.get("candidate_sequence", 0))
         previous_blocker = saved.get("blocked_reason")
         self._blocked_reason = None
@@ -642,11 +788,18 @@ class Agent:
             saved.get("trunk_tool_evidence")
         )
         if previous_blocker:
-            self._trunk.add_user(
-                "The archived session was resumed after this previously recorded "
-                f"external blocker: {previous_blocker}. Re-evaluate it from current "
-                "evidence before declaring the session blocked again."
-            )
+            if _candidate_step_reported_as_blocker(previous_blocker):
+                self._trunk.add_user(
+                    "The archived session stopped before candidate verification. Select "
+                    "the source change in strategy. The execution branch supplies the "
+                    f"editing and verification tools. Previous report: {previous_blocker}"
+                )
+            else:
+                self._trunk.add_user(
+                    "The archived session was resumed after this previously recorded "
+                    f"external blocker: {previous_blocker}. Re-evaluate it from current "
+                    "evidence before declaring the session blocked again."
+                )
         pending = saved.get("pending_hypothesis")
         if isinstance(pending, dict):
             direction = str(pending.get("direction") or "interrupted hypothesis")
@@ -745,47 +898,6 @@ class Agent:
         """Answer a user question from session evidence without touching Worker state."""
         return await self._observer.answer(question)
 
-    async def _observe_lifecycle(self, node: str, summary: str) -> None:
-        """Emit a best-effort explanation that cannot fail Worker execution."""
-        try:
-            await self._observer.explain(node, summary)
-        except asyncio.CancelledError:
-            raise
-        except _SessionFinishRequested:
-            raise
-        except Exception as error:
-            await self._log(
-                f"Observer unavailable: {type(error).__name__}: "
-                f"{redact_sensitive_text(str(error))[:1000]}",
-                role="error",
-            )
-
-    async def _summarize_direction_outcome(self, result: BranchResult) -> str:
-        """Generate isolated, bounded memory for one completed direction."""
-        summary: str | None = None
-        try:
-            summary = await self._await_rejectable(
-                self._observer.summarize_direction(
-                    direction=result.direction,
-                    outcome=result.outcome,
-                    description=result.description,
-                    time_s=result.time_s,
-                )
-            )
-        except asyncio.CancelledError:
-            raise
-        except _SessionFinishRequested:
-            raise
-        except Exception as error:
-            await self._log(
-                f"Direction summarizer unavailable: {type(error).__name__}: "
-                f"{redact_sensitive_text(str(error))[:1000]}",
-                role="error",
-            )
-        return summary or compact_attempt_summary(
-            result.direction, result.description
-        )
-
     async def _wait_for_provider_resume(
         self, error: Exception, state_name: str
     ) -> None:
@@ -841,7 +953,7 @@ class Agent:
         if not items:
             return False
         for text in items:
-            message = f"User-provided runtime context:\n{text}"
+            message = RUNTIME_CONTEXT_PREFIX + text
             self._trunk.add_user(message)
             if conversation is not self._trunk:
                 conversation.add_user(message)
@@ -898,6 +1010,28 @@ class Agent:
         """Append a structured event to the LLM transcript log (.eleos/transcript.jsonl)."""
         import time as _time
         self._transcript.record(event_type, {"ts": _time.time(), **data})
+        work = getattr(self, "_direction_work", None)
+        if work is None:
+            return
+        if event_type == "llm_request_start":
+            work.worker_requests += 1
+        elif event_type == "llm_response":
+            work.record_response(data["usage"], data["cache_hit"])
+        elif event_type == "tool_interaction":
+            previous = len(work.diagnostics)
+            previous_failure = work.last_failed_target
+            work.record_tool(data["name"], data["result"])
+            pending = getattr(self, "_pending_hypothesis_checkpoint", None)
+            if pending and (
+                len(work.diagnostics) > previous or work.last_failed_target is not previous_failure
+            ):
+                record = self._hypothesis_library.get(pending["hypothesis_id"])
+                if record is not None:
+                    self._hypothesis_library.save(replace(
+                        record,
+                        diagnostics=list(work.diagnostics),
+                        work={**record.work, "last_failed_target": work.last_failed_target},
+                    ))
 
     def _persist_benchmark_observation(self, observation: dict) -> None:
         self._benchmark_observations.append(observation)
@@ -1003,6 +1137,9 @@ class Agent:
             "result_status": "error" if result.startswith("Error:") else "ok",
             "error_type": error_type,
         })
+        if error_type == "tool_unavailable_in_phase":
+            await self._log(f"  {result}", role="agent")
+            return
 
         if name == "read_file":
             path = args.get("path", "?")
@@ -1018,14 +1155,23 @@ class Agent:
 
         elif name == "edit_file":
             path = args.get("path", "?")
-            search = args.get("search", "")
-            replace = args.get("replace", "")
             if result == "OK":
-                await self._log(f"  ✏️  EDIT {path}", role="system")
-                diff_line = _first_diff_line(search, replace)
-                if diff_line:
-                    await self._log(f"     - {diff_line[0]}", role="system")
-                    await self._log(f"     + {diff_line[1]}", role="system")
+                edits = args.get("edits")
+                if isinstance(edits, list):
+                    await self._log(f"  ✏️  EDIT {path} ({len(edits)} edits)", role="system")
+                    for item in edits[:3]:
+                        diff_line = _first_diff_line(item.get("search", ""), item.get("replace", ""))
+                        if diff_line:
+                            await self._log(f"     - {diff_line[0]}", role="system")
+                            await self._log(f"     + {diff_line[1]}", role="system")
+                else:
+                    search = args.get("search", "")
+                    replace = args.get("replace", "")
+                    await self._log(f"  ✏️  EDIT {path}", role="system")
+                    diff_line = _first_diff_line(search, replace)
+                    if diff_line:
+                        await self._log(f"     - {diff_line[0]}", role="system")
+                        await self._log(f"     + {diff_line[1]}", role="system")
             else:
                 await self._log(f"  ❌ EDIT FAILED {path}: {result}", role="error")
 
@@ -1034,6 +1180,9 @@ class Agent:
             content = args.get("content", "")
             lines = content.count("\n") + 1
             await self._log(f"  📝 CREATE {path} ({lines} lines)", role="system")
+
+        elif name == "revert_edits":
+            await self._log(f"  ↩️  REVERT {result[:200]}", role="system")
 
         elif name == "run_target":
             label = self._discovery.plan.measurement_plan.description
@@ -1125,6 +1274,13 @@ class Agent:
                         "diagnostic only",
                         role="system",
                     )
+                elif action == "experiment":
+                    for step in (data["probe"], *data["steps"]):
+                        await self._log(
+                            f"     {step['label']}: {step['status']}"
+                            + (f" ({step['failures'][0]})" if step["failures"] else ""),
+                            role="error" if step["status"] == "failed" else "system",
+                        )
             except Exception:
                 await self._log(f"     {result[:300]}", role="system")
 
@@ -1456,11 +1612,10 @@ class Agent:
     ) -> str | None:
         """Run the tool-use loop: LLM responds → execute tools → continue.
 
-        Collects all assistant content across requests (the LLM may emit analysis
-        alongside tool calls). Returns the concatenated content.
-        Also includes run_target results in the collected content for downstream parsing.
+        Return the final structured decision when present. Keep intermediate text
+        and run_target output for the narrative fallback.
         """
-        tools = get_tools_for_state(state_name)
+        tools = get_tools_for_state("strategize" if state_name == "explore" else state_name)
         discovery = getattr(self, "_discovery", None)
         measurement = discovery.plan.measurement_plan if discovery is not None else None
         # Do not expose a meaningless profiling action. A model-authored plan may
@@ -1470,14 +1625,24 @@ class Agent:
                 tool for tool in tools
                 if tool["function"]["name"] != "profile_target"
             ]
+        allowed_tools = {tool["function"]["name"] for tool in tools}
         all_content: list[str] = []
         request_sequence = 0
+        progress = BranchProgress() if state_name in {"branch", "flexible"} else None
+        planning_progress = PlanningProgress() if state_name in {"explore", "strategize"} else None
+        post_winning_run_turns = 0
+        last_run_improved = False
+        verified_regressions = 0
 
         while True:
             request_sequence += 1
 
             while True:
-                await self._drain_user_context(conversation, state_name)
+                new_context = await self._drain_user_context(conversation, state_name)
+                if new_context and progress:
+                    progress.reset()
+                if new_context and planning_progress:
+                    planning_progress.reset()
                 self._raise_if_session_finish_requested()
                 self._raise_if_direction_rejected()
                 self._llm_request_sequence += 1
@@ -1493,7 +1658,22 @@ class Agent:
                 await self._update_state()
 
                 # Call LLM
-                api_messages = conversation.to_api_messages()
+                branch_status = ""
+                trailing_status = ""
+                if state_name == "branch":
+                    manager = getattr(self, "_source_manager", None)
+                    generation = getattr(manager, "discovery_generation", None)
+                    if generation is not None:
+                        verified = getattr(self._executor, "_last_run_valid", None)
+                        status = {True: "passed", False: "failed", None: "unverified"}[verified]
+                        branch_status = f"Current source generation {generation}. Current run_target verification: {status}."
+                elif state_name == "flexible":
+                    trailing_status = self._build_flexible_status_ledger()
+                api_messages = conversation.to_api_messages(
+                    focused_branch=state_name == "branch",
+                    branch_status=branch_status,
+                    trailing_status=trailing_status,
+                )
                 context_stats = conversation.last_api_compaction
                 if any(
                     context_stats.get(name, 0)
@@ -1599,30 +1779,34 @@ class Agent:
 
             # If no tool calls, LLM is done — log its final reasoning
             if not tool_calls:
-                valid_strategy_result = True
+                if state_name in {"explore", "flexible"}:
+                    if content and state_name == "flexible":
+                        await self._log(f"  💭 {content[:500]}", role="agent")
+                    self._log_transcript("llm_request_end", {
+                        "actor": "harness", "request_id": request_id, "outcome": "complete",
+                    })
+                    return content
                 if state_name == "strategize":
-                    strategy_text = response.content or ""
-                    if "DIRECTIONS:" in strategy_text:
-                        valid_strategy_result = bool(
-                            self._parse_directions(strategy_text)
+                    decision = self._strategy_result(content or "")
+                    if (
+                        decision and decision[0] != "DIRECTIONS"
+                        and _candidate_step_reported_as_blocker(decision[1])
+                    ):
+                        correction = (
+                            "Candidate editing and run_target are available in the execution "
+                            "branch. Return DIRECTIONS with the candidate change to verify."
                         )
-                    elif "UNREACHABLE:" in strategy_text:
-                        valid_strategy_result = bool(
-                            self._parse_unreachable(strategy_text)
-                        )
-                    elif "BLOCKED:" in strategy_text:
-                        valid_strategy_result = bool(self._parse_blocked(strategy_text))
+                    elif decision:
+                        self._log_transcript("llm_request_end", {
+                            "actor": "harness", "request_id": request_id, "outcome": "complete",
+                        })
+                        return content
                     else:
-                        valid_strategy_result = False
-                if not valid_strategy_result:
-                    correction = (
-                        "Your strategic response did not contain a parseable single "
-                        "DIRECTIONS:, UNREACHABLE:, or BLOCKED: result. A DIRECTIONS "
-                        "result requires one substantive numbered hypothesis; terminal "
-                        "results require a concrete reason. Continue investigating with "
-                        "the available tools while material evidence can still be "
-                        "obtained, then provide exactly one valid result block."
-                    )
+                        correction = (
+                            "Your strategic response did not contain a parseable single "
+                            "DIRECTIONS:, UNREACHABLE:, or BLOCKED: result. Give one "
+                            "numbered direction or a concrete reason for ending the session."
+                        )
                     conversation.add_user(correction)
                     self._log_transcript("llm_request_end", {
                         "actor": "harness",
@@ -1636,6 +1820,23 @@ class Agent:
                     if state_name == "branch" and content and "RESULT:" in content
                     else None
                 )
+                if branch_result and (
+                    branch_result.outcome == "needs_candidate"
+                    or (
+                        branch_result.outcome == "blocked"
+                        and _candidate_step_reported_as_blocker(branch_result.description)
+                    )
+                ):
+                    self._promote_candidate_direction()
+                    conversation.add_user(
+                        "Continue this transaction with the proposed candidate. Use edit_file "
+                        "or create_file for the implementation and run_target for formal "
+                        "verification. Keep only edits intended for the production candidate."
+                    )
+                    self._log_transcript("llm_request_end", {
+                        "actor": "harness", "request_id": request_id, "outcome": "continued_for_candidate",
+                    })
+                    continue
                 if (
                     state_name in {"branch", "consolidate"}
                     and not self._executor._run_target_called
@@ -1654,8 +1855,6 @@ class Agent:
                         "You haven't called run_target() yet. You MUST call run_target() "
                         "to verify your changes, then provide a RESULT block. Continue."
                     )
-                    if content:
-                        all_content.append(content)
                     self._log_transcript("llm_request_end", {
                         "actor": "harness",
                         "request_id": request_id,
@@ -1695,7 +1894,23 @@ class Agent:
             await self._update_state()
 
             for tc in tool_calls:
-                result = await self._await_rejectable(self._executor.execute(tc))
+                if tc.name not in allowed_tools:
+                    result = (
+                        f"Error: [tool_unavailable_in_phase] {tc.name} is unavailable in {state_name}."
+                    )
+                    if state_name == "strategize" and tc.name in _CANDIDATE_TOOLS:
+                        result += " Return DIRECTIONS for a candidate branch to edit and call run_target."
+                else:
+                    if tc.name == "run_target":
+                        work = getattr(self, "_direction_work", None)
+                        if work is not None:
+                            work.run_target_calls += 1
+                        if state_name == "branch":
+                            self._promote_candidate_direction()
+                    if tc.name == "recall_tool_result":
+                        result = await self._executor.execute(tc, conversation=conversation)
+                    else:
+                        result = await self._await_rejectable(self._executor.execute(tc))
                 bounded_result = conversation.add_tool_result(
                     tc.id, tc.name, result
                 )
@@ -1714,22 +1929,121 @@ class Agent:
                 await self._log_tool_call(
                     tc, result, initiated_by="llm", request_id=request_id
                 )
+                if progress:
+                    if tc.name == "revert_edits":
+                        progress.reset()
+                    else:
+                        progress.observe(tc.name, tc.arguments, result)
+                if state_name == "flexible" and tc.name == "revert_edits":
+                    self._record_flexible_revert_result(result)
+                if planning_progress:
+                    planning_progress.observe(tc.name, tc.arguments, result)
 
                 # Include run_target results in collected content for downstream parsing
                 if tc.name == "run_target":
                     all_content.append(f"[run_target output]: {result}")
 
             if (
+                state_name == "flexible"
+                and any(tc.name == "run_target" for tc in tool_calls)
+            ):
+                if await self._handle_flexible_run_target(conversation):
+                    self._log_transcript("llm_request_end", {
+                        "actor": "harness",
+                        "request_id": request_id,
+                        "outcome": "repair_completed",
+                    })
+                    return "REPAIR_COMPLETED"
+            elif (
                 state_name in {"branch", "consolidate"}
+                and any(tc.name == "run_target" for tc in tool_calls)
                 and self._executor._run_target_called
                 and self._executor._last_run_valid is not True
             ):
+                post_winning_run_turns = 0
+                last_run_improved = False
                 conversation.add_user(build_fix_message(
                     error_details=(
                         "The harness rejected the last run: verification_passed=false. "
                         "Its timing is invalid and must not be cited as an improvement."
                     ),
                 ))
+            elif (
+                state_name == "branch"
+                and any(tc.name == "run_target" for tc in tool_calls)
+                and self._executor._run_target_called
+                and self._executor._last_run_valid is True
+            ):
+                post_winning_run_turns = 0
+                last_result = getattr(self._executor, "_last_run_result", None)
+                candidate_time = getattr(last_result, "wall_time_s", None)
+                best_time = getattr(self._state, "best_time_s", 0.0)
+                improved = self._is_repair() or (
+                    isinstance(candidate_time, (int, float))
+                    and (best_time <= 0 or candidate_time < best_time)
+                )
+                last_run_improved = bool(improved)
+                if improved:
+                    verified_regressions = 0
+                    timing_note = (
+                        f" ({candidate_time:.4f}s vs best {best_time:.4f}s)"
+                        if isinstance(candidate_time, (int, float)) and best_time > 0
+                        else ""
+                    )
+                    conversation.add_user(
+                        f"run_target passed all contract checks and improved the metric{timing_note}. "
+                        "Do not spend extra turns on post-hoc captures, disassembly, or redundant audits. "
+                        "Return RESULT now with status: verified so the harness can consolidate this win and advance."
+                    )
+                else:
+                    verified_regressions += 1
+                    timing_note = (
+                        f"{candidate_time:.4f}s vs best {best_time:.4f}s"
+                        if isinstance(candidate_time, (int, float)) and best_time > 0
+                        else "no improvement over best"
+                    )
+                    if verified_regressions == 1:
+                        conversation.add_user(
+                            f"run_target passed correctness checks but did NOT improve the metric ({timing_note}). "
+                            "Do NOT throw away your working edits immediately if a concrete bottleneck caused the regression: "
+                            "run a quick diagnostic or structural check via run_shell (for example checking hot state/frame size, "
+                            "stage/dispatch counts, register spill, or per-stage timings) to identify WHY it was slower. "
+                            "If a targeted in-place fix (especially removing redundant work/state or completing a coupled cleanup) "
+                            "can turn this into a clear win, edit, verify with a fast proxy check, and re-run run_target. "
+                            "Only if the core mechanism itself is disproven, return RESULT with status: falsified and the exact cause."
+                        )
+                    else:
+                        conversation.add_user(
+                            f"This refined run_target still passed correctness without beating best ({timing_note}). "
+                            "Unless a concrete new structural fix predicts a materially faster result, return RESULT now "
+                            "with status: falsified and the exact measured findings so the planner can pivot cleanly."
+                        )
+            elif state_name == "branch":
+                if any(tc.name in {"edit_file", "create_file"} for tc in tool_calls):
+                    post_winning_run_turns = 0
+                    last_run_improved = False
+                elif (
+                    last_run_improved
+                    and self._executor._run_target_called
+                    and self._executor._last_run_valid is True
+                    and not any(tc.name == "run_target" for tc in tool_calls)
+                ):
+                    post_winning_run_turns += 1
+                    if post_winning_run_turns == 3:
+                        conversation.add_user(
+                            "A winning verified run_target result is already recorded with no subsequent edits. "
+                            "Stop post-hoc inspection and return RESULT now with status: verified."
+                        )
+                    elif post_winning_run_turns >= 5:
+                        self._log_transcript("branch_progress", {
+                            "action": "yield",
+                            "reason": "Submitted existing winning verified run_target result after extended post-verification inspection.",
+                            "request_id": request_id,
+                        })
+                        return (
+                            "RESULT:\nstatus: verified\ndescription: Existing winning verified run_target result "
+                            "submitted after post-verification inspection."
+                        )
 
             self._log_transcript("llm_request_end", {
                 "actor": "harness",
@@ -1737,6 +2051,41 @@ class Agent:
                 "outcome": "tools_executed",
                 "tool_count": len(tool_calls),
             })
+            review = progress.review() if progress else None
+            if review:
+                action, reason = review
+                self._log_transcript("branch_progress", {"action": action, "reason": reason, "request_id": request_id})
+                await self._log(f"Branch progress ({action}): {reason}", role="agent")
+                if state_name == "flexible":
+                    conversation.add_user(
+                        f"{reason} Stop re-reading files you already inspected — make a concrete "
+                        "edit, run a quick check via run_shell, call run_target() to verify, call "
+                        "revert_edits() to pivot cleanly, or finish if no high-leverage bottleneck remains."
+                    )
+                    progress.reset()
+                elif action == "warn":
+                    conversation.add_user(
+                        f"{reason} Stop re-reading files you already inspected — apply your candidate "
+                        "edit with edit_file and call run_target, run a distinct diagnostic probe, or "
+                        "return RESULT with the missing evidence so the planner can select another approach."
+                    )
+                else:
+                    if self._executor._last_run_valid is True:
+                        return f"RESULT:\nstatus: verified\ndescription: Existing run_target result submitted for verification. {reason}"
+                    tree = getattr(self, "_exploration", None)
+                    if tree and tree.current_experiment:
+                        tree.current_experiment.stalled = True
+                    return (f"RESULT:\nstatus: inconclusive\ndescription: Repeated observations after a progress warning. {reason}"
+                            "\nnext_action: Choose a different probe or changed control within this direction.")
+            planning_nudge = planning_progress.review() if planning_progress else None
+            if planning_nudge:
+                self._log_transcript("planning_progress", {"action": "nudge", "reason": planning_nudge, "request_id": request_id})
+                await self._log(f"Planning progress (nudge): {planning_nudge}", role="agent")
+                conversation.add_user(
+                    f"{planning_nudge} Planning mode is read-only and cannot edit or run benchmarks. "
+                    "Stop re-reading the same files and return one valid planning action now so the "
+                    "execution branch can inspect remaining line details, implement, and measure it."
+                )
 
     # --- State: OBSERVE ---
 
@@ -1924,6 +2273,7 @@ class Agent:
             await self._log(
                 "Baseline already meets the objective; skipping profile collection."
             )
+            self._trunk.add_system(self._agent_system_prompt(), cache=True)
             return True
 
         # Profile
@@ -1997,19 +2347,23 @@ class Agent:
             self._artifacts.session_id,
             limit=None,
         )
-        recent_ledger = self._hypothesis_library.session_ledger(
-            self._artifacts.session_id,
-            limit=16,
+        recent_evidence = []
+        latest_failure = next(
+            (item for item in reversed(all_ledger) if item.get("last_failed_target")),
+            None,
         )
-        omitted_ledger = max(0, len(all_ledger) - len(recent_ledger))
-        ledger_context = {
-            "older_records_omitted": omitted_ledger,
-            "recent_records": recent_ledger,
-            "lookup": (
-                "Use search_hypotheses and inspect_hypothesis for older or "
-                "overlapping experiments."
-            ),
-        }
+        for item in all_ledger[-6:]:
+            evidence = {
+                key: item[key] for key in ("blocked_reason", "next_action", "diagnostic")
+                if item.get(key)
+            }
+            if evidence:
+                recent_evidence.append(f"- #{item['sequence']} " + json.dumps(evidence, ensure_ascii=False))
+        if latest_failure:
+            recent_evidence.append(
+                f"- Latest failed run_target (#{latest_failure['sequence']}) "
+                + json.dumps(latest_failure["last_failed_target"], ensure_ascii=False)
+            )
         attempt_summaries = "\n".join(
             (
                 f"- #{item['sequence']} [{item['status']}]"
@@ -2035,18 +2389,7 @@ class Agent:
             file_listing=file_listing,
             project_context=self._discovery.to_strategy_prompt(),
             attempt_summaries=attempt_summaries,
-            hypothesis_history=(
-                _bounded_recent_context(
-                    self._hypothesis_history,
-                    max_items=6,
-                    max_chars=6_000,
-                )
-            ),
-            hypothesis_ledger=json.dumps(
-                ledger_context,
-                ensure_ascii=False,
-                indent=2,
-            ) if all_ledger else "(none yet)",
+            hypothesis_ledger="\n".join(recent_evidence) or "(none yet)",
             consolidation_lessons=(
                 _bounded_recent_context(
                     self._integration_lessons,
@@ -2059,94 +2402,120 @@ class Agent:
                 self, "_repair_baseline_diagnostic", "(not available)"
             ),
         )
-        self._trunk.add_user(message)
-
-        # Run tool loop (LLM can read files, search, profile)
-        response = await self._tool_loop(self._trunk, "strategize")
-
-        if "UNREACHABLE:" in (response or ""):
-            reason = self._parse_unreachable(response or "")
-            await self._log(f"\n⛔ Objective declared unreachable: {reason}", role="agent")
-            self._blocked_reason = reason
-            await self._observe_lifecycle(
-                "strategy_result",
-                f"The Worker declared the objective unreachable. Recorded reason: {reason}",
-            )
-            return None
-
-        if "BLOCKED:" in (response or ""):
-            reason = self._parse_blocked(response or "")
-            await self._log(f"\nWork blocked: {reason}", role="agent")
-            self._blocked_reason = reason
-            await self._observe_lifecycle(
-                "strategy_result",
-                f"The Worker declared the session blocked. Recorded reason: {reason}",
-            )
-            return None
-
-        directions = self._parse_directions(response or "")
-
-        if directions:
-            direction = directions[0]
-            await self._log(
-                f"Selected direction for branch verification: {direction}",
-                role="agent",
-            )
-        else:
-            await self._log("No valid direction was parsed. Response tail:", role="error")
-            await self._log((response or "")[-500:], role="error")
-            await self._observe_lifecycle(
-                "strategy_result",
-                "The strategy request returned, but the harness could not parse a valid "
-                f"direction. Response tail: {(response or '')[-500:]}",
-            )
-            return None
-
-        repeated = self._repeated_blocker_for_direction(direction)
-        if repeated is not None and not self._declares_new_blocker_evidence(direction):
-            rejected = getattr(self, "_rejected_blocker_directions", set())
-            direction_id = direction_fingerprint(direction)
-            if direction_id in rejected:
-                reason = (
-                    "strategy repeated a direction that depends on the same blocked "
-                    f"condition as {repeated.hypothesis_id}: "
-                    f"{repeated.blocked_reason or repeated.description}"
+        tree = getattr(self, "_exploration", None)
+        context = ""
+        if tree is not None:
+            legacy_statuses = {item["sequence"]: item["status"] for item in all_ledger
+                               if item["sequence"] <= tree.legacy_through}
+            if tree.directions:
+                self._trunk.compact_with_tool_evidence(
+                    "Continue from the current accepted baseline.", tool_names=self._STRATEGY_HANDOFF_TOOLS,
+                    max_evidence_chars=_WORKING_EVIDENCE_CHARS,
                 )
-                await self._log(f"\nWork blocked: {reason}", role="agent")
-                self._blocked_reason = reason
-                await self._observe_lifecycle("strategy_result", reason)
-                return None
-            rejected.add(direction_id)
-            self._rejected_blocker_directions = rejected
-            feedback = (
-                "The proposed direction repeats an external blocker already recorded in "
-                f"{repeated.hypothesis_id}. Its blocker was: "
-                f"{repeated.blocked_reason or repeated.description}. Select a materially "
-                "different observation or implementation path. Retry this mechanism only "
-                "when the direction states a concrete `New evidence:` or `Changed "
-                "condition:` that resolves the blocker."
+            baseline_log = getattr(self, "_baseline_execution_log_path", None)
+            background = (
+                f"Objective: {self._objective}\n{self._gap_description()}\n"
+                f"{self._discovery.to_strategy_prompt()}\nProject files:\n{file_listing}\n"
+                f"Observations: {self._format_profile_json()}\n"
+                + (f"Baseline execution log: {baseline_log}\n" if baseline_log else "")
+                + f"Baseline evidence: {getattr(self, '_repair_baseline_diagnostic', '')}\n"
+                f"Complete experiment index:\n{attempt_summaries}\n"
+                f"Recent evidence:\n{chr(10).join(recent_evidence)}\n"
+                f"Integration lessons:\n{chr(10).join(self._integration_lessons[-6:])[:6000]}"
             )
-            await self._log(feedback, role="agent")
-            self._trunk.add_user(feedback)
-            self._log_transcript("repeated_blocker_rejected", {
-                "actor": "harness",
-                "direction": direction,
-                "blocked_hypothesis_id": repeated.hypothesis_id,
-                "blocker_fingerprint": repeated.blocker_fingerprint,
-            })
-            return await self._strategize()
+            while not tree.finished:
+                if self._session_finish_event.is_set():
+                    raise _SessionFinishRequested()
+                architecture = tree.map_context(self._project_dir)
+                if len(architecture) > 12_000:
+                    map_path = (self._artifacts.session_dir / "code-map.json").relative_to(self._project_dir)
+                    architecture = (architecture[:12_000].rsplit("\n", 1)[0] +
+                                    f"\nMore source anchors: search or page {map_path.as_posix()}. Check file revisions before reuse.")
+                self._trunk.add_user(
+                    f"{background}\n\nCode map (accepted source baseline):\n{architecture}\n\n"
+                    f"Exploration tree:\n{tree.context()}\n"
+                    + (PLANNING_PROTOCOL.replace("<direction>", tree.current.id) if tree.current else INITIAL_PLAN)
+                )
+                planning_start = len(self._trunk.messages)
+                while True:
+                    response = await self._tool_loop(self._trunk, "explore")
+                    if not tree.directions:
+                        decision = self._strategy_result(response or "")
+                        if decision and decision[0] == "BLOCKED" and not _candidate_step_reported_as_blocker(decision[1]):
+                            self._blocked_reason = decision[1]
+                            self._save_checkpoint()
+                            return None
+                    try:
+                        trial = tree.apply(response or "", self._project_dir,
+                                           self._hypothesis_sequence + 1, self._state.accepted_changes,
+                                           goal=self._session_goal.value,
+                                           reads=self._trunk.observed_read_paths(planning_start),
+                                           legacy_statuses=legacy_statuses)
+                        break
+                    except (ValueError, OSError) as error:
+                        self._trunk.add_user(f"Planning decision rejected: {error}. Correct the action.")
+                if trial is not None:
+                    direction = trial.instruction
+                    current = tree.current
+                    shared_evidence = "\n".join(f"#{n}: {finding}" for n, finding in list(current.findings.items())[-3:])
+                    context = (f"\n\nDirection {current.id}: {current.question}\n"
+                               f"{current.prediction}\n{shared_evidence}\n{trial.reason}\n"
+                               f"Method session {current.method.id}: {current.method.title}\n"
+                               f"{tree.method_context()}\n\nShared code map (accepted baseline):\n{architecture}")
+                    break
+                self._trunk.compact_with_tool_evidence(
+                    "Continue from the recorded exploration tree.", tool_names=self._STRATEGY_HANDOFF_TOOLS,
+                    max_evidence_chars=_WORKING_EVIDENCE_CHARS,
+                )
+                self._save_checkpoint()
+                await self._log(f"Exploration updated: {tree.context()[:320]}", role="agent")
+            else:
+                blockers = [d for d in tree.directions if d.status == "blocked"]
+                if blockers:
+                    self._blocked_reason = "\n".join(f"{d.id}: {d.conclusion}" for d in blockers)
+                    self._save_checkpoint()
+                return None
+        else:
+            self._trunk.add_user(message)
+            response = await self._tool_loop(self._trunk, "strategize")
+            decision = self._strategy_result(response or "")
+            if decision is None:
+                await self._log("No valid direction was parsed. Response tail:", role="error")
+                await self._log((response or "")[-500:], role="error")
+                return None
+            kind, direction = decision
+            if kind != "DIRECTIONS":
+                await self._log(f"\n{kind}: {direction}", role="agent")
+                self._blocked_reason = direction
+                return None
+        await self._log(f"Selected direction for branch verification: {direction}", role="agent")
 
-        await self._observe_lifecycle(
-            "strategy_result",
-            f"The harness selected this Worker strategy for branch testing: {direction}",
-        )
-
-        handoff_stats = self._trunk.compact_with_tool_evidence(
+        handoff = (
             "## Harness-Selected Active Hypothesis\n\n"
             "This is the direction selected for the active branch. Continue it until "
-            "it is verified, falsified, or blocked:\n"
-            f"{direction}",
+            f"it is verified, falsified, or blocked:\n{direction}{context}"
+        )
+        prior_refs = dict.fromkeys(re.findall(r"(?<![\w-])(?:#|[hH])([0-9]{1,9})\b", direction))
+        for sequence in list(prior_refs)[:3]:
+            record = self._hypothesis_library.get(f"{self._artifacts.session_id}-h{int(sequence):04d}")
+            if record is not None and record.session_id == self._artifacts.session_id:
+                handoff += "\n\n" + self._hypothesis_library.branch_reference(record)
+        repeated = self._repeated_blocker_for_direction(direction)
+        if repeated is not None and not self._declares_new_blocker_evidence(direction):
+            handoff += (
+                f"\n\nRelated direction {repeated.hypothesis_id} reported: "
+                f"{repeated.blocked_reason or repeated.description}. "
+                "If this candidate depends on the same prerequisite, check for a "
+                "changed condition before repeating the experiment."
+            )
+
+        carry_line = re.search(r"(?mi)^Carry:[ \t]*([^\r\n]*)", response or "")
+        carry_refs = set(re.findall(r"\bE-[0-9a-f]{12}\b", carry_line[1])) if carry_line else set()
+        handoff_stats = self._trunk.compact_with_tool_evidence(
+            handoff,
             tool_names=self._STRATEGY_HANDOFF_TOOLS,
+            max_evidence_chars=_WORKING_EVIDENCE_CHARS,
+            carry_refs=carry_refs,
         )
         self._log_transcript("context_handoff", {
             "actor": "harness",
@@ -2159,6 +2528,52 @@ class Agent:
         return direction
 
     # --- State: BRANCH ---
+
+    def _promote_candidate_direction(self) -> None:
+        original = getattr(self, "_active_direction", None) or ""
+        if self._is_repair() or not _DIAGNOSTIC_DIRECTION.match(original):
+            return
+        direction = _DIAGNOSTIC_DIRECTION.sub("Kind: optimize", original, count=1)
+        self._active_direction = direction
+        pending = getattr(self, "_pending_hypothesis_checkpoint", None)
+        hypothesis_id = pending["hypothesis_id"] if pending else None
+        tree = getattr(self, "_exploration", None)
+        if tree and tree.current_experiment:
+            tree.current_experiment.kind = "optimize"
+        if hypothesis_id:
+            record = self._hypothesis_library.get(hypothesis_id)
+            if record is not None:
+                self._hypothesis_library.save(replace(
+                    record, direction=direction, scope=direction_scope(direction),
+                    direction_fingerprint=direction_fingerprint(direction),
+                ))
+        self._log_transcript("direction_promoted", {
+            "actor": "harness", "hypothesis_id": hypothesis_id,
+            "original_direction": original, "direction": direction,
+        })
+
+    def _retain_branch_discovery(self, conversation: Conversation, start: int) -> None:
+        calls = [
+            call for message in conversation.messages[start:]
+            for call in message.tool_calls or ()
+        ]
+        if not calls or any(call.name not in _DISCOVERY_TOOLS and call.name != "recall_tool_result" for call in calls):
+            return
+        if self._source_manager.has_branch_changes():
+            return
+        stats = conversation.compact_with_tool_evidence(
+            "Use the retained read-only investigation to choose the next action.",
+            tool_names=_DISCOVERY_TOOLS,
+            max_evidence_chars=_WORKING_EVIDENCE_CHARS,
+        )
+        self._trunk = conversation
+        self._log_transcript("context_handoff", {
+            "actor": "harness",
+            "from_state": "branch",
+            "to_state": "strategize",
+            "source_generation": self._source_manager.discovery_generation,
+            **stats,
+        })
 
     async def _run_branch(
         self, direction: str, hypothesis_sequence: int
@@ -2177,11 +2592,6 @@ class Agent:
         self._active_direction = direction
         self._direction_rejection_reason = ""
         self._direction_reject_event.clear()
-        await self._observe_lifecycle(
-            "branch_enter",
-            f"The Worker is entering a transactional branch for hypothesis "
-            f"{hypothesis_sequence}: {direction}",
-        )
         self._source_manager.begin_branch(f"hypothesis_{hypothesis_sequence}")
         self._measurement_context = f"hypothesis {hypothesis_sequence}"
         branch_result: BranchResult | None = None
@@ -2201,7 +2611,7 @@ class Agent:
                     role="agent",
                 )
                 branch_result = BranchResult(
-                    direction=direction,
+                    direction=self._active_direction,
                     success=False,
                     description=description,
                     outcome="stopped_by_user",
@@ -2214,7 +2624,7 @@ class Agent:
                 self._log_transcript("user_intervention", {
                     "actor": "user",
                     "action": "reject_direction",
-                    "direction": direction,
+                    "direction": self._active_direction,
                     "reason": reason,
                     "hypothesis_sequence": hypothesis_sequence,
                 })
@@ -2224,7 +2634,7 @@ class Agent:
                     role="agent",
                 )
                 branch_result = BranchResult(
-                    direction=direction,
+                    direction=self._active_direction,
                     success=False,
                     description=description,
                     outcome="rejected_by_user",
@@ -2236,7 +2646,7 @@ class Agent:
             if provenance and artifacts is not None:
                 provenance.update({
                     "hypothesis_sequence": hypothesis_sequence,
-                    "direction": direction,
+                    "direction": self._active_direction,
                     "outcome": (
                         branch_result.outcome if branch_result is not None
                         else "interrupted"
@@ -2255,17 +2665,6 @@ class Agent:
             self._active_direction = None
             self._direction_rejection_reason = ""
             self._direction_reject_event.clear()
-            outcome = branch_result.outcome if branch_result is not None else "interrupted"
-            description = branch_result.description if branch_result is not None else (
-                "The branch ended before producing a BranchResult."
-            )
-            finish_event = getattr(self, "_session_finish_event", None)
-            if finish_event is None or not finish_event.is_set():
-                await self._observe_lifecycle(
-                    "branch_leave",
-                    f"Hypothesis {hypothesis_sequence} left its transaction with outcome "
-                    f"{outcome}. {description}",
-                )
 
     async def _run_active_branch(
         self, direction: str, hypothesis_sequence: int
@@ -2281,6 +2680,7 @@ class Agent:
             ),
         )
         branch_conv = self._trunk.fork(branch_msg)
+        branch_start = len(branch_conv.messages)
 
         # Let LLM do its thing — pure tool loop, no state constraints
         self._state.state = AgentState.OPTIMIZING
@@ -2292,9 +2692,24 @@ class Agent:
         self._executor._last_run_result = None
         self._measurement_failure_description = None
 
-        response = await self._tool_loop(branch_conv, "branch")
+        try:
+            response = await self._tool_loop(branch_conv, "branch")
+        finally:
+            self._retain_branch_discovery(branch_conv, branch_start)
+        direction = getattr(self, "_active_direction", None) or direction
         result = self._parse_branch_result(response or "", direction)
-
+        work = getattr(self, "_direction_work", None)
+        if result.outcome == "diagnosed" and work and work.diagnostics:
+            latest = work.diagnostics[-1]
+            failed = next((
+                step for step in (latest["probe"], *latest["steps"])
+                if step["status"] == "failed"
+            ), None)
+            if failed:
+                result.outcome = "inconclusive"
+                reason = f"{failed['label']}: {', '.join(failed['failures'])}"
+                result.description = f"Diagnostic evidence incomplete: {reason}. {result.description}"
+                result.next_action = ""
         # A read-only investigation can disprove its own premise. With no net source
         # change there is no candidate to verify, and expensive measurement would
         # only remeasure baseline noise.
@@ -2473,28 +2888,10 @@ class Agent:
 
     async def _consolidate(self, result: BranchResult) -> bool:
         """Run consolidation with unconditional transaction cleanup."""
-        await self._observe_lifecycle(
-            "consolidation_enter",
-            f"The harness is entering consolidation for verified candidate "
-            f"{result.candidate_id or '(unknown)'}. {result.description}",
-        )
-        should_continue: bool | None = None
         try:
-            should_continue = await self._run_consolidation_transaction(result)
-            return should_continue
+            return await self._run_consolidation_transaction(result)
         finally:
             self._source_manager.end_branch()
-            disposition = (
-                "continue with another strategy"
-                if should_continue is True else
-                "stop because the objective was reached"
-                if should_continue is False else
-                "remain unresolved because consolidation was interrupted"
-            )
-            await self._observe_lifecycle(
-                "consolidation_leave",
-                f"Consolidation left its transaction and will {disposition}.",
-            )
 
     def _compact_after_consolidation(
         self,
@@ -2851,8 +3248,12 @@ class Agent:
         self._hypothesis_sequence += 1
         sequence = self._hypothesis_sequence
         hypothesis_id = f"{self._artifacts.session_id}-h{sequence:04d}"
+        tree = getattr(self, "_exploration", None)
+        parent = tree.current if tree else None
         self._hypothesis_library.save(HypothesisRecord(
             hypothesis_id=hypothesis_id,
+            exploration_direction_id=parent.id if parent else None,
+            method_session_id=parent.method.id if parent and parent.method else None,
             session_id=self._artifacts.session_id,
             sequence=sequence,
             target=self._target,
@@ -2882,7 +3283,11 @@ class Agent:
         )
         best: tuple[float, HypothesisRecord] | None = None
         for record in records:
+            if record.diagnostics:
+                continue  # Checked experiments enforce fresh prerequisites at execution.
             reason = record.blocked_reason or record.description
+            if _candidate_step_reported_as_blocker(record.description or reason):
+                continue  # Older archives could classify candidate work as externally blocked.
             blocker_terms = blocker_tokens(reason)
             prior_direction_terms = blocker_tokens(record.direction)
             overlap = direction_terms & blocker_terms
@@ -2927,6 +3332,9 @@ class Agent:
         record = self._hypothesis_library.get(hypothesis_id)
         if record is None:
             return
+        # The durable record includes any promotion that occurred after the
+        # transaction-free checkpoint, including on cancellation or crash recovery.
+        result.direction = record.direction
         speedup = (
             self._state.baseline_time_s / result.time_s
             if result.time_s is not None and result.time_s > 0
@@ -2946,6 +3354,12 @@ class Agent:
             result.blocker_fingerprint or blocker_fingerprint(blocked_reason)
             if blocked_reason else ""
         )
+        work = getattr(self, "_direction_work", None)
+        diagnostics = work.diagnostics if work else record.diagnostics
+        stats = work.summary(result) if work else record.work
+        if getattr(self, "_exploration", None):
+            self._exploration.record(record.sequence, "verified" if result.success else status,
+                                     result.description, result.time_s)
         self._hypothesis_library.save(replace(
             record,
             status=status,
@@ -2956,6 +3370,9 @@ class Agent:
             candidate_id=result.candidate_id,
             blocked_reason=blocked_reason,
             blocker_fingerprint=result.blocker_fingerprint,
+            diagnostics=diagnostics,
+            work=stats,
+            next_action=redact_sensitive_text(result.next_action),
         ))
         self._log_transcript("branch_outcome", {
             "actor": "harness",
@@ -2968,6 +3385,8 @@ class Agent:
             "candidate_id": result.candidate_id,
             "blocked_reason": blocked_reason,
             "blocker_fingerprint": result.blocker_fingerprint,
+            "work": stats,
+            "next_action": result.next_action,
         })
 
     # --- Main Loop ---
@@ -2980,12 +3399,14 @@ class Agent:
         """Execute one optimization session and finalize its provenance manifest."""
         if pause_after_baseline and (self._resume_ready or self._initial_baseline is None or self._session_contract is None):
             raise ValueError("Pausing after baseline requires a fresh, preflighted session")
-        self._artifacts.mark_running()
+        model_settings = self._model_settings()
+        self._artifacts.mark_running(model_settings=model_settings)
         if self._artifacts.is_resumed:
             self._log_transcript("session_resume", {
                 "actor": "harness",
                 "resume_count": self._artifacts._manifest.get("resume_count", 1),
                 "phase": "ready_for_strategy",
+                **model_settings,
             })
         try:
             await self._run_session(pause_after_baseline=pause_after_baseline)
@@ -3036,6 +3457,7 @@ class Agent:
     async def _run_session(self, *, pause_after_baseline: bool = False) -> None:
         """Execute the full optimization state machine."""
         if self._resume_ready:
+            self._save_checkpoint()
             await self._log(
                 f"Resuming archived session {self._artifacts.session_id} from its "
                 "last safe Agent checkpoint."
@@ -3062,11 +3484,433 @@ class Agent:
         if not pause_after_baseline:
             await self._run_strategy_cycle()
 
+    async def _commit_flexible_acceptance(
+        self,
+        *,
+        candidate_time: float,
+        candidate_samples: list[float],
+        summary: str,
+        repair: bool = False,
+    ) -> None:
+        """Mechanically commit a verified win and reopen a fresh rollback transaction."""
+        provenance = self._source_manager.branch_provenance()
+        self._hypothesis_sequence += 1
+        seq = self._hypothesis_sequence
+        hypothesis_id = f"{self._artifacts.session_id}-h{seq:04d}"
+        speedup = (
+            self._state.baseline_time_s / candidate_time
+            if not repair and candidate_time > 0
+            else None
+        )
+        edited_files = sorted(
+            {
+                edit["path"]
+                for edit in (provenance or {}).get("edits", [])
+                if isinstance(edit, dict) and isinstance(edit.get("path"), str)
+            }
+        )
+        scope = ", ".join(edited_files) if edited_files else "flexible checkpoint"
+        self._source_manager.commit_branch()
+        self._state.accepted_changes += 1
+        if repair:
+            self._repair_completed = True
+        else:
+            self._state.best_time_s = candidate_time
+            self._best_samples = list(candidate_samples)
+        self._hypothesis_history.append(
+            f"v{self._state.accepted_changes}: {summary}"
+        )
+        accepted_ledger = getattr(self, "_flexible_accepted_ledger", None)
+        if accepted_ledger is None:
+            accepted_ledger = []
+            self._flexible_accepted_ledger = accepted_ledger
+        accepted_ledger.append({
+            "version": self._state.accepted_changes,
+            "time_s": None if repair else round(candidate_time, 4),
+            "speedup": None if speedup is None else round(speedup, 2),
+            "files": edited_files[:8],
+            "summary": summary[:160],
+        })
+        self._flexible_unaccepted_since_commit = 0
+        if provenance:
+            provenance.update({
+                "hypothesis_sequence": seq,
+                "direction": f"Flexible checkpoint v{self._state.accepted_changes} ({scope})",
+                "outcome": "accepted",
+                "description": summary,
+                "candidate_id": f"checkpoint-v{self._state.accepted_changes}",
+            })
+            self._artifacts.append_jsonl("branch-provenance.jsonl", provenance)
+        self._hypothesis_library.save(HypothesisRecord(
+            hypothesis_id=hypothesis_id,
+            session_id=self._artifacts.session_id,
+            sequence=seq,
+            target=self._target,
+            optimization_mode=self._optimization_mode.value,
+            objective=self._objective,
+            direction=f"Flexible checkpoint v{self._state.accepted_changes} ({scope})",
+            status="accepted",
+            description=summary,
+            baseline_time_s=self._state.baseline_time_s,
+            candidate_time_s=None if repair else candidate_time,
+            speedup=speedup,
+            scope=scope,
+            summary=summary,
+        ))
+        self._save_checkpoint()
+        await self._update_state()
+        await self._log(
+            f"  ✅ ACCEPTED & COMMITTED checkpoint v{self._state.accepted_changes}: {summary}",
+            role="agent",
+        )
+        if not repair:
+            self._source_manager.begin_branch(f"flexible-v{self._state.accepted_changes}")
+
+    async def _handle_flexible_run_target(self, conversation: Conversation) -> bool:
+        """Mechanically gate a run_target call inside the flexible continuous loop.
+
+        Returns True only when a repair session has been verified and committed.
+        """
+        if not self._source_manager.has_branch_changes():
+            conversation.add_user(
+                "No transactional edit_file/create_file changes are present to accept. "
+                "Apply source changes via edit_file/create_file before running run_target()."
+            )
+            return False
+        if self._executor._last_run_valid is not True:
+            self._record_flexible_unaccepted(
+                kind="verification_failed",
+                files=self._source_manager.branch_modified_files(),
+                time_s=None,
+                reason="run_target failed mechanical verification",
+            )
+            conversation.add_user(
+                "run_target failed mechanical verification (verification_passed=false). "
+                "Its timing is invalid and nothing was committed. Inspect the failure, fix it "
+                "in place, or call revert_edits() to restore the last accepted checkpoint."
+            )
+            return False
+
+        last_result = self._executor._last_run_result
+        if self._is_repair():
+            await self._commit_flexible_acceptance(
+                candidate_time=getattr(last_result, "wall_time_s", 0.0),
+                candidate_samples=[],
+                summary="Verified repair passed reproducer, exact baseline output, and validation.",
+                repair=True,
+            )
+            return True
+
+        context = f"flexible trial v{self._state.accepted_changes + 1}"
+        measurement = await self._measure_candidate_against_reference(context)
+        if measurement is None:
+            detail = self._measurement_failure_description or "benchmark gate failed"
+            self._record_flexible_unaccepted(
+                kind="measurement_failed",
+                files=self._source_manager.branch_modified_files(),
+                time_s=None,
+                reason=detail,
+            )
+            conversation.add_user(
+                f"Mechanical benchmark comparison could not complete ({detail}). "
+                "Nothing was committed. Fix the issue or call revert_edits()."
+            )
+            return False
+
+        comparison = measurement.comparison
+        cand_time = comparison.candidate_median_s
+        ref_time = comparison.baseline_median_s
+        if comparison.accepted:
+            total_speedup = (
+                self._state.baseline_time_s / cand_time if cand_time > 0 else 1.0
+            )
+            summary = (
+                f"{ref_time:.4f}s → {cand_time:.4f}s "
+                f"({total_speedup:.2f}x vs baseline {self._state.baseline_time_s:.4f}s)"
+            )
+            await self._commit_flexible_acceptance(
+                candidate_time=cand_time,
+                candidate_samples=self._timing_samples(measurement.candidate_result),
+                summary=summary,
+                repair=False,
+            )
+            gap = self._gap_description()
+            conversation.add_user(
+                f"ACCEPTED & COMMITTED as checkpoint v{self._state.accepted_changes}: "
+                f"{cand_time:.4f}s ({total_speedup:.2f}x vs initial baseline "
+                f"{self._state.baseline_time_s:.4f}s; {gap}). "
+                "Your working tree is now the locked baseline checkpoint. "
+                "Continue directly to the next highest-leverage optimization (or summarize and "
+                "stop if the objective is well-met and no major bottleneck remains)."
+            )
+            return False
+
+        self._record_flexible_unaccepted(
+            kind="not_accepted",
+            files=self._source_manager.branch_modified_files(),
+            time_s=cand_time,
+            reason=comparison.reason,
+        )
+        conversation.add_user(
+            f"run_target passed correctness checks but was NOT accepted by the benchmark gate "
+            f"({cand_time:.4f}s vs current best {ref_time:.4f}s: {comparison.reason}). "
+            "Nothing was committed and your uncommitted edits are still in place. "
+            "Either diagnose WHY it was slower via quick run_shell checks and refine in place, "
+            "or call revert_edits() to restore checkpoint "
+            f"v{self._state.accepted_changes} and try a different high-leverage mechanism."
+        )
+        return False
+
+    def _record_flexible_unaccepted(
+        self,
+        *,
+        kind: str,
+        files: list[str],
+        time_s: float | None,
+        reason: str,
+    ) -> None:
+        """Record a bounded mechanical summary of a rejected/failed/reverted flexible attempt."""
+        ledger = getattr(self, "_flexible_rejected_ledger", None)
+        if ledger is None:
+            ledger = []
+            self._flexible_rejected_ledger = ledger
+        file_list = list(files[:6])
+        after_v = self._state.accepted_changes
+        if (
+            kind == "reverted"
+            and ledger
+            and ledger[-1].get("after_v") == after_v
+            and ledger[-1].get("files") == file_list
+            and not ledger[-1].get("reverted")
+        ):
+            ledger[-1]["reverted"] = True
+            return
+        ledger.append({
+            "kind": kind,
+            "after_v": after_v,
+            "time_s": None if time_s is None else round(time_s, 4),
+            "files": file_list,
+            "reason": " ".join(reason.split())[:120],
+            "reverted": kind == "reverted",
+        })
+        if len(ledger) > 12:
+            del ledger[:-12]
+        self._flexible_unaccepted_since_commit = (
+            int(getattr(self, "_flexible_unaccepted_since_commit", 0)) + 1
+        )
+
+    def _record_flexible_revert_result(self, tool_result: str) -> None:
+        """Parse revert_edits output and record non-empty rollbacks in the mechanical ledger."""
+        try:
+            payload = json.loads(tool_result)
+        except (TypeError, ValueError):
+            return
+        reverted = payload.get("reverted_files") if isinstance(payload, dict) else None
+        if not isinstance(reverted, list) or not reverted:
+            return
+        files = [str(item) for item in reverted if isinstance(item, str)]
+        if files:
+            self._record_flexible_unaccepted(
+                kind="reverted",
+                files=files,
+                time_s=None,
+                reason="reverted before acceptance",
+            )
+
+    def _build_flexible_status_ledger(self) -> str:
+        """Render a compact, mechanical ground-truth ledger appended after conversation history.
+
+        Placed at the tail of each provider request so earlier context stays cacheable
+        while ultra-long sessions never lose track of accepted checkpoints, dirty files,
+        or previously reverted attempts after sliding-window eviction.
+        """
+        lines = ["[Session State Ledger — Mechanical Ground Truth]"]
+        accepted_count = self._state.accepted_changes
+        if self._is_repair():
+            status = "verified" if self._repair_completed else "open"
+            lines.append(f"- Mode: repair | Accepted Checkpoints: v{accepted_count} | Status: {status}")
+        else:
+            baseline = self._state.baseline_time_s
+            best = self._state.best_time_s
+            speedup = (baseline / best) if best > 0 else 1.0
+            lines.append(
+                f"- Mode: optimize | Baseline: {baseline:.4f}s | "
+                f"Current Best: v{accepted_count} {best:.4f}s ({speedup:.2f}x) | "
+                f"Gap: {self._gap_description()}"
+            )
+
+        accepted_ledger = list(getattr(self, "_flexible_accepted_ledger", []))
+        if accepted_ledger:
+            shown = accepted_ledger[-12:]
+            header = (
+                f"- Accepted Checkpoints ({len(accepted_ledger)} total, showing last {len(shown)}):"
+                if len(accepted_ledger) > len(shown)
+                else f"- Accepted Checkpoints ({len(accepted_ledger)}):"
+            )
+            lines.append(header)
+            for item in shown:
+                ver = item.get("version", "?")
+                files = ", ".join(item.get("files") or []) or "(no file diff)"
+                if item.get("time_s") is not None:
+                    sp = item.get("speedup")
+                    sp_text = f" ({sp:.2f}x)" if isinstance(sp, (int, float)) else ""
+                    lines.append(f"  - v{ver}: {item['time_s']:.4f}s{sp_text} [{files}]")
+                else:
+                    lines.append(f"  - v{ver}: {item.get('summary', 'accepted')} [{files}]")
+        elif self._hypothesis_history:
+            shown_hist = self._hypothesis_history[-8:]
+            lines.append(f"- Accepted Checkpoints ({len(self._hypothesis_history)}):")
+            for entry in shown_hist:
+                lines.append(f"  - {entry[:160]}")
+
+        uncommitted = (
+            self._source_manager.branch_modified_files()
+            if hasattr(self, "_source_manager") and hasattr(self._source_manager, "branch_modified_files")
+            else []
+        )
+        if uncommitted:
+            shown_dirty = ", ".join(uncommitted[:10])
+            suffix = f" (+{len(uncommitted) - 10} more)" if len(uncommitted) > 10 else ""
+            lines.append(f"- Uncommitted Working-Tree Edits (since v{accepted_count}): {shown_dirty}{suffix}")
+        else:
+            lines.append(f"- Uncommitted Working-Tree Edits (since v{accepted_count}): (clean — matches v{accepted_count})")
+
+        rejected_ledger = list(getattr(self, "_flexible_rejected_ledger", []))
+        if rejected_ledger:
+            lines.append(
+                "- Recent Unaccepted / Reverted Attempts "
+                "(do not repeat the same mechanism without new differentiating evidence):"
+            )
+            for item in rejected_ledger[-8:]:
+                after_v = item.get("after_v", "?")
+                files = ", ".join(item.get("files") or []) or "(no files)"
+                kind = str(item.get("kind", "rejected"))
+                if item.get("time_s") is not None:
+                    tag = "not accepted, reverted" if item.get("reverted") else "not accepted"
+                    detail = f"{item['time_s']:.4f}s ({tag})"
+                elif kind == "reverted":
+                    detail = "reverted"
+                else:
+                    tag = f"{kind}, reverted" if item.get("reverted") else kind
+                    reason = item.get("reason") or ""
+                    detail = f"{tag}: {reason}" if reason else tag
+                lines.append(f"  - after v{after_v}: {detail} [{files}]")
+
+        unaccepted_streak = int(getattr(self, "_flexible_unaccepted_since_commit", 0))
+        if not self._is_repair() and self._objective_met() and unaccepted_streak >= 3:
+            lines.append(
+                f"- Progress Note: Objective is already met (v{accepted_count} = "
+                f"{self._state.best_time_s:.4f}s) with {unaccepted_streak} consecutive "
+                "unaccepted or reverted attempt(s) since the last commit. Continue only if "
+                "you have a materially different high-leverage structural mechanism; otherwise "
+                "revert any unneeded uncommitted edits, stop calling tools, and present a concise summary."
+            )
+        return "\n".join(lines)
+
+    async def _run_flexible_cycle(self) -> None:
+        """Run the streamlined single-loop engineering session with mechanical checkpoints."""
+        self._ensure_control_state()
+        if self._objective_met() and self._is_repair():
+            await self._log(
+                f"Objective already satisfied by baseline: {self._gap_description()}",
+                role="agent",
+            )
+            self._state.state = AgentState.DONE
+            await self._update_state()
+            return
+
+        if not self._resume_ready or not self._trunk.messages:
+            self._trunk = Conversation()
+            self._trunk.add_system(
+                build_flexible_system_prompt(
+                    constraints=self._constraints,
+                    measurement_plan=self._discovery.plan.measurement_plan.to_prompt(),
+                    validation_plan=self._discovery.plan.validation_plan.to_prompt(),
+                    session_goal="repair" if self._is_repair() else "optimize",
+                    minimum_improvement=self._config.minimum_improvement,
+                ),
+                cache=True,
+            )
+            tracked_files = tuple(sorted(self._source_manager.get_tracked_files()))
+            visible_files = list(dict.fromkeys((*tracked_files, *self._discovery.inventory[:80])))
+            file_listing = "\n".join(visible_files) or "(expand relevant paths with list_files/search)"
+            self._trunk.add_user(
+                build_flexible_kickoff_message(
+                    target=self._target,
+                    workload=self._workload,
+                    objective=self._objective,
+                    baseline_time=self._state.baseline_time_s,
+                    best_time=self._state.best_time_s,
+                    gap=self._gap_description(),
+                    project_context=self._discovery.to_strategy_prompt(),
+                    file_listing=file_listing,
+                    baseline_log_path=getattr(self, "_baseline_execution_log_path", None),
+                    session_goal="repair" if self._is_repair() else "optimize",
+                    failure_evidence=getattr(self, "_repair_baseline_diagnostic", "(not available)"),
+                ),
+                cache=True,
+            )
+        else:
+            self._trunk.add_user(
+                f"Session resumed cleanly at checkpoint v{self._state.accepted_changes} "
+                f"(baseline {self._state.baseline_time_s:.4f}s, best {self._state.best_time_s:.4f}s; "
+                f"{self._gap_description()}). Continue optimizing from this verified baseline."
+            )
+
+        await self._log("\n--- Flexible Engineering Loop ---", role="agent")
+        self._state.state = AgentState.OPTIMIZING
+        await self._update_state()
+        self._source_manager.begin_branch(f"flexible-v{self._state.accepted_changes}")
+        final_reply: str | None = None
+        try:
+            final_reply = await self._tool_loop(self._trunk, "flexible")
+        except _SessionFinishRequested:
+            await self._log(
+                "Finishing at user request; rolling back uncommitted edits to the last accepted checkpoint.",
+                role="agent",
+            )
+        finally:
+            if self._source_manager.branch_active:
+                self._source_manager.end_branch()
+
+        if final_reply and final_reply.strip().upper().startswith("BLOCKED:"):
+            self._blocked_reason = final_reply.strip()[len("BLOCKED:"):].strip()
+        self._state.state = (
+            AgentState.BLOCKED
+            if self._blocked_reason and not self._objective_met()
+            else AgentState.DONE
+        )
+        self._save_checkpoint()
+        await self._update_state()
+
+        final_x = (
+            self._state.baseline_time_s / self._state.best_time_s
+            if self._state.best_time_s > 0
+            else 1.0
+        )
+        if self._is_repair():
+            if self._repair_completed:
+                await self._log("\nDone. Repair verified.")
+            elif self._blocked_reason:
+                await self._log(f"\nRepair blocked: {self._blocked_reason}")
+        else:
+            await self._log(
+                f"\nDone. Best: {self._state.best_time_s:.4f}s "
+                f"({final_x:.2f}x speedup, {self._state.accepted_changes} accepted checkpoint(s))"
+            )
+        await self._write_report(final_x)
+        await self._write_cache_stats()
+
     async def _run_strategy_cycle(self) -> None:
         """Continue from a verified baseline and transaction-free trunk state."""
         self._ensure_control_state()
+        if getattr(self, "_flexible_exploration", False):
+            await self._run_flexible_cycle()
+            return
 
-        if self._objective_met():
+        tree = getattr(self, "_exploration", None)
+        explore_all = tree is not None and not self._is_repair()
+        if self._objective_met() and not explore_all:
             await self._log(
                 f"Objective already satisfied by baseline: {self._gap_description()}",
                 role="agent",
@@ -3074,23 +3918,28 @@ class Agent:
         else:
             # Evidence drives this loop. It has no call, retry, hypothesis, or phase
             # count that can terminate work while material progress remains possible.
-            while not self._objective_met():
+            while explore_all or not self._objective_met():
                 if self._session_finish_event.is_set():
                     break
+                self._direction_work = DirectionWork()
                 try:
                     direction = await self._strategize()
                 except _SessionFinishRequested:
+                    self._direction_work = None
                     break
                 if direction is None:
+                    self._direction_work = None
                     break
 
                 hypothesis_id, sequence = self._register_hypothesis(direction)
                 self._mark_hypothesis_running(hypothesis_id)
+                trial = tree.current_experiment if tree else None
+                purpose = "repair" if self._is_repair() else "optimize"
                 if hasattr(self, "_events"):
                     await self._events.emit(EventKind.CONTEXT, {
                         "ui_event": "round_start",
                         "round": sequence,
-                        "purpose": "repair" if self._is_repair() else "optimize",
+                        "purpose": trial.kind if trial else purpose,
                         "direction": direction,
                         "hypothesis_id": hypothesis_id,
                     })
@@ -3116,12 +3965,13 @@ class Agent:
                         outcome="inconclusive",
                     )
                     self._finish_hypothesis(hypothesis_id, result)
+                    self._direction_work = None
                     self._record_hypothesis_outcome(result)
                     if hasattr(self, "_events"):
                         await self._events.emit(EventKind.CONTEXT, {
                             "ui_event": "round_result",
                             "round": sequence,
-                            "purpose": "diagnose" if result.outcome == "diagnosed" else ("repair" if self._is_repair() else "optimize"),
+                            "purpose": trial.kind if trial else purpose,
                             "direction": result.direction,
                             "hypothesis_id": hypothesis_id,
                             "outcome": result.outcome,
@@ -3138,24 +3988,14 @@ class Agent:
 
                 self._pending_hypothesis_checkpoint = None
                 result.hypothesis_id = hypothesis_id
-                if self._session_finish_event.is_set():
-                    result.summary = compact_attempt_summary(
-                        result.direction, result.description
-                    )
-                else:
-                    try:
-                        result.summary = await self._summarize_direction_outcome(result)
-                    except _SessionFinishRequested:
-                        result.summary = compact_attempt_summary(
-                            result.direction, result.description
-                        )
                 self._finish_hypothesis(hypothesis_id, result)
+                self._direction_work = None
                 self._record_hypothesis_outcome(result)
                 if hasattr(self, "_events"):
                     await self._events.emit(EventKind.CONTEXT, {
                         "ui_event": "round_result",
                         "round": sequence,
-                        "purpose": "diagnose" if result.outcome == "diagnosed" else ("repair" if self._is_repair() else "optimize"),
+                        "purpose": trial.kind if trial else ("diagnose" if result.outcome == "diagnosed" else purpose),
                         "direction": result.direction,
                         "hypothesis_id": hypothesis_id,
                         "outcome": result.outcome,
@@ -3172,13 +4012,19 @@ class Agent:
                     break
 
                 if result.success:
+                    prior_version = self._state.accepted_changes
                     try:
                         should_continue = await self._consolidate(result)
                     except _SessionFinishRequested:
                         self._save_checkpoint()
                         break
+                    if trial:
+                        trial.integration = "committed" if self._state.accepted_changes > prior_version else "rolled_back"
+                        tree.revision += 1
+                        if self._repair_completed:
+                            tree.finish_repair(sequence)
                     self._save_checkpoint()
-                    if not should_continue:
+                    if not should_continue and not explore_all:
                         break
                 else:
                     self._save_checkpoint()
@@ -3186,7 +4032,7 @@ class Agent:
         # DONE
         self._state.state = (
             AgentState.BLOCKED
-            if self._blocked_reason and not self._objective_met()
+            if self._blocked_reason and (explore_all or not self._objective_met())
             else AgentState.DONE
         )
         await self._update_state()
@@ -3310,6 +4156,23 @@ class Agent:
             lines.extend(f"- {constraint}" for constraint in self._constraints)
             lines.append("")
 
+        tree = getattr(self, "_exploration", None)
+        if tree and tree.directions:
+            lines.extend(["## Exploration", "", tree.overview, ""])
+            for direction in tree.directions:
+                lines.extend([f"### {direction.id} · {direction.title} [{direction.status}]", "",
+                              direction.question, "", direction.conclusion, ""])
+                if direction.prediction:
+                    lines.extend([f"Prediction: {direction.prediction}", ""])
+                for n, implication in direction.findings.items():
+                    lines.append(f"- Evidence #{n}: {implication}")
+                for method in direction.sessions:
+                    lines.append(f"- {method.id} · {method.title} [{method.status}] {method.conclusion}")
+                    for trial in method.experiments:
+                        lines.append(f"  - #{trial.sequence} · {trial.variant} vs {trial.control} "
+                                     f"[{trial.status}] {trial.integration}")
+                lines.append("")
+
         if self._state.history:
             lines.append("## Accepted Changes\n")
             lines.append("| Change | Time (s) | Speedup | Description |")
@@ -3330,6 +4193,41 @@ class Agent:
                 else "No optimization attempts were recorded in this session."
             )
         lines.append("")
+
+        work_records = [
+            record for record in self._hypothesis_library.session_records(self._artifacts.session_id)
+            if record.work
+        ]
+        if work_records:
+            lines.extend([
+                "## Work by Hypothesis",
+                "",
+                "Strategy and branch activity. Token counts use provider-reported usage "
+                "and exclude exact local cache hits. Total includes provider-cached input and output. "
+                "Missing usage makes reported counts lower bounds. Consolidation is recorded in the transcript.",
+                "",
+                "| Direction | Worker requests | Local cache hits | Total tokens | Uncached input | Output | Missing usage | "
+                "Diagnostic seconds | Shell seconds | Skipped steps | run_target calls | "
+                "Valid candidates | Measurement |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ])
+            for record in work_records:
+                work = record.work
+                if "worker_requests" not in work:
+                    # An interrupted transaction may have saved only its latest
+                    # mechanical failure before it reached the accounting boundary.
+                    lines.append(f"| {record.sequence} | " + " | ".join(["unrecorded"] * 12) + " |")
+                    continue
+                lines.append(
+                    f"| {record.sequence} | {work['worker_requests']} | "
+                    f"{work['exact_cache_hits']} | {work.get('total_tokens', 'unrecorded')} | "
+                    f"{work['uncached_input_tokens']} | {work['output_tokens']} | "
+                    f"{work['responses_without_usage']} | {work['diagnostic_wall_time_s']:.2f} | "
+                    f"{work['shell_wall_time_s']:.2f} | {work['skipped_steps']} | "
+                    f"{work['run_target_calls']} | {work['valid_candidates']} | "
+                    f"{work['measurement_status']} |"
+                )
+            lines.append("")
 
         if self._integration_lessons:
             lines.append("## Integration Lessons\n")
@@ -3373,34 +4271,29 @@ class Agent:
 
     # --- Parsing Helpers ---
 
-    def _parse_directions(self, text: str) -> list[str]:
-        """Parse DIRECTIONS block from LLM response.
-
-        Handles various formats:
-        - DIRECTIONS: followed by numbered lines
-        - Wrapped in markdown code blocks
-        - Mixed with other content
-        """
-        directions: list[str] = []
-
-        # Strip markdown code fences
-        cleaned = re.sub(r"```\w*\n?", "", text)
-
-        # Try to find DIRECTIONS: section
-        if "DIRECTIONS:" in cleaned:
-            section = cleaned.split("DIRECTIONS:", 1)[1]
-            # Stop at next section marker
-            for marker in ("THINKING:", "RESULT:"):
-                if marker in section:
-                    section = section.split(marker)[0]
-            directions = self._extract_numbered_lines(section)
-
-        # Fallback: look for numbered lines after analysis content
-        if not directions:
-            # Try finding numbered lines that look like optimization directions
-            directions = self._extract_numbered_lines(cleaned)
-
-        return directions[:1]
+    def _strategy_result(self, text: str) -> tuple[str, str] | None:
+        """Read a single top-level decision from the final strategy response."""
+        if re.search(r"<(?:tool_calls?|invoke)\b", text, re.IGNORECASE):
+            return None
+        headers = list(_STRATEGY_HEADER.finditer(text))
+        if len(headers) != 1:
+            return None
+        header = headers[0]
+        kind = header.group(1)
+        body = text[header.end():].strip().removesuffix("```").strip()
+        if kind == "DIRECTIONS":
+            directions = self._extract_numbered_lines(body)
+            if not directions:
+                return None
+            value = directions[0]
+            note = re.split(r"\s+(?:\*\*)?BLOCKED:(?:\*\*)?\s*", value, maxsplit=1)
+            if len(note) == 2 and _candidate_step_reported_as_blocker(note[1]):
+                value = note[0]
+        elif kind == "BLOCKED":
+            value = self._parse_blocked(body)
+        else:
+            value = self._parse_unreachable(body)
+        return (kind, value) if value else None
 
     def _extract_numbered_lines(self, text: str) -> list[str]:
         """Extract numbered list items (1. xxx, 2. xxx) from text."""
@@ -3437,6 +4330,8 @@ class Agent:
                         result.outcome = "falsified"
                     elif status == "diagnosed":
                         result.outcome = "diagnosed"
+                    elif status == "needs_candidate":
+                        result.outcome = "needs_candidate"
                     elif status == "blocked":
                         result.outcome = "blocked"
                     else:
@@ -3448,6 +4343,8 @@ class Agent:
                         pass
                 elif line.startswith("description:"):
                     result.description = line.split(":", 1)[1].strip()
+                elif line.startswith("next_action:"):
+                    result.next_action = line.split(":", 1)[1].strip()[:500]
             if result.outcome == "blocked":
                 result.blocked_reason = result.description
             return result
@@ -3478,12 +4375,8 @@ class Agent:
 
         return result
 
-    def _parse_blocked(self, text: str) -> str:
+    def _parse_blocked(self, section: str) -> str:
         """Extract a concrete external blocker from a BLOCKED block."""
-        section = text.split("BLOCKED:", 1)[1]
-        for marker in ("DIRECTIONS:", "UNREACHABLE:", "RESULT:"):
-            if marker in section:
-                section = section.split(marker, 1)[0]
         values: list[str] = []
         for line in section.strip().splitlines():
             line = line.strip()
@@ -3493,12 +4386,8 @@ class Agent:
                 values.append(f"Needed: {line.split(':', 1)[1].strip()}")
         return " | ".join(values) if values else section.strip()[:500]
 
-    def _parse_unreachable(self, text: str) -> str:
+    def _parse_unreachable(self, section: str) -> str:
         """Extract reason from UNREACHABLE: block."""
-        section = text.split("UNREACHABLE:", 1)[1]
-        for marker in ("DIRECTIONS:", "THINKING:"):
-            if marker in section:
-                section = section.split(marker)[0]
         lines = []
         for line in section.strip().split("\n"):
             line = line.strip()

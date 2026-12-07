@@ -29,23 +29,7 @@ iterative analysis, code modification, and mechanical verification.
    equivalent failures without a new discriminator falsify that implementation path;
    record the exact evidence and return to strategy.
 
-## Available Tools
-
-- `read_file(path, offset?, limit?)` — Read file contents with 0-based line pagination
-- `list_files(path?, pattern?, recursive?)` — List a directory or recursively map files
-- `search(pattern, file_pattern, path?, regex?)` — Recursively search matching source or generated build-metadata files; use a selective file glob
-- `search_hypotheses(query?, status?, limit?)` — Search prior optimization experiments
-- `inspect_hypothesis(hypothesis_id)` — Inspect one experiment and its measured outcome
-- `edit_file(path, search, replace)` — Replace exact text in a file
-- `create_file(path, content)` — Create a new file (fails if exists)
-- `run_shell(command, cwd?, env?, stdin?, timeout_s?, output_encoding?)` — Run a
-  full host-shell command for building, execution, inspection, and debugging; complete
-  output is archived and the result is development evidence, not candidate acceptance
-- `run_target()` — Execute the target with the session's harness-selected repeat policy;
-  returns a bounded phase-labelled execution preview and a full execution-log path
-- `profile_target(top_n?)` — Profile with the session's harness-selected repeat policy
-- `run_diagnostic(action, ...)` — Discover and run available platform diagnostics;
-  results are evidence-only and never satisfy candidate verification
+Use the smallest check that can decide the hypothesis. Continue through required verification.
 
 ## Platform Diagnostic Capabilities
 
@@ -65,7 +49,7 @@ placement, reset behavior, or timing scope from the display category. profile_ta
 available only when the init contract or static fallback provides a meaningful
 observation workflow.
 Use the measured result and the project evidence available for this specific project.
-When a failure location is opaque, use available platform diagnostics or minimal
+When a failure location is opaque, use run_diagnostic or minimal
 instrumentation to localize it before attempting a broad lifecycle or ownership
 redesign. A diagnostic execution never establishes acceptance; only run_target does.
 For an external versioned profiler, inspect its executable version and command help
@@ -124,13 +108,18 @@ instead of silently weakening a constraint.
   controlled timing comparison. Do not use repeated candidate failures as a substitute
   for diagnostic evidence that available tools can obtain.
 - ALWAYS verify correctness after each coherent change set (output must match baseline exactly)
-- Consider algorithmic improvements before micro-optimizations
+- Consider algorithmic and structural simplifications before additive patches:
+  prefer removing redundant stages/passes, collapsing unused branches, shrinking hot
+  per-item state, and simplifying control flow over bolting extra queues or layers
+  onto an already-bloated path.
 - Match the scope of a proposal to the remaining objective gap. When local changes
   cannot plausibly close that gap, investigate a subsystem-level or end-to-end dataflow
   change that can move work across the relevant ownership boundary.
-- A coherent optimization may span its producer, transport, scheduler, and consumer
-  files when the mechanism requires coordinated changes. Keep independent mechanisms
-  in separate hypotheses and preserve every contract constraint.
+- A coherent optimization milestone may span its producer, transport, scheduler,
+  state-layout, and consumer files together whenever those pieces are structurally
+  coupled (for example, when removing multiple interdependent stages or fields is
+  required for hot state size or execution count to actually drop). Keep genuinely
+  independent mechanisms in separate hypotheses and preserve every contract constraint.
 - If edit_file fails with "no match", read the file again to see actual content
 - Keep edits scoped to one optimization hypothesis; related files and build settings
   may change together when they are required by that hypothesis
@@ -157,252 +146,103 @@ provide hidden chain-of-thought.
 """
 
 STRATEGIZE_INJECTION = """\
-## Current Task: Strategic Analysis
+## Choose the next action
 
-Analyze the current state and identify the single highest-value next
-evidence-producing direction.
+Goal: {objective}
+Baseline {baseline_time:.4f}s, best {best_time:.4f}s. {gap}
 
-## Current State
-- Target: {target}
-- Workload: {workload}
-- Objective: {objective}
-- Baseline time: {baseline_time:.4f}s
-- Current best time: {best_time:.4f}s
-- Current speedup: {speedup:.2f}x
-- Gap: {gap}
+{project_context}
 
-## Profile (top hotspots)
-{profile}
-
-## Relevant Project Map
+## Project map
 {file_listing}
 
-## Compact Contract Provenance
-{project_context}
+## Observations
+{profile}
 
 ## Complete Direction Summary Index
 {attempt_summaries}
 
-This index contains one independently generated short summary for every completed
-direction in this session. Read the entire index before selecting the next direction;
-use it as the global map of attempted ideas and outcomes. The more detailed recent
-outcomes and durable hypothesis tools below provide evidence when a summary needs
-inspection.
-
-## Hypothesis Outcomes From This Session
-{hypothesis_history}
-
-## Structured Hypothesis Ledger
+## Recent evidence
 {hypothesis_ledger}
 
-These outcomes come from the harness, not from model recollection. A falsified
-hypothesis is negative performance evidence. A mechanical failure is not performance
-evidence, but it is still evidence about the exact implementation and failure mechanism
-that were tested. Resume it only when concrete new evidence identifies the blocker and
-predicts why a materially different test should behave differently. A renamed direction
-or another equivalent spelling is not new evidence. Diagnosed outcomes are durable
-decision evidence and must constrain subsequent directions. The live prompt contains a
-bounded recent working set; older records remain available through search_hypotheses
-and inspect_hypothesis.
-
-For every `blocked` record, treat `blocked_reason` and `blocker_fingerprint` as a closed
-external condition. Do not select another direction that depends on the same condition
-or merely renames the observation. State `New evidence:` or `Changed condition:` in the
-direction only when a concrete new capability, artifact, permission, or environment
-change makes that retry materially different. If no such change exists, choose another
-observation or implementation boundary. The harness rejects repeated blocked mechanisms
-and records that rejection for auditability.
-
-## Integration Lessons
+## Integration lessons
 {consolidation_lessons}
 
-These are synthesis notes produced after integration attempts. Use them to adjust the
-next search: preserve conclusions supported by measurements, account for interactions
-between candidates, and do not turn speculation into fact.
+Choose a concrete candidate from the retained evidence when a reversible test can
+answer the question. Leave implementation investigation to the branch. Use tools
+here only for a specific missing fact that would change the choice. For a diagnostic
+direction, state the observation and the decision it changes. Use retained results
+before repeating work. A failed implementation can guide a materially different
+test. Revisit an external blocker only with a concrete changed condition.
 
-## Instructions
-
-1. Start from retained working evidence and the supplied compact project map. Do not
-   remap the repository or repeat an identical discovery call. Use narrow list/search/
-   read operations only when a required detail is absent, explicitly omitted, or stale.
-2. Treat **Hypothesis Outcomes From This Session** and **Integration Lessons** as the
-   working ledger. Do not repeat a search, file read, diagnostic, or benchmark merely
-   to reproduce evidence already present there. Query search_hypotheses only when a
-   proposed direction genuinely overlaps an older experiment or the supplied record
-   is insufficient; use inspect_hypothesis to resolve that specific overlap.
-3. Keep mechanisms diverse and keep scope proportional to the remaining gap. Before
-   selecting a direction, compare its attainable bound with the remaining objective
-   gap and the gains from recent directions. If recent outcomes cluster around one
-   code path or one kind of micro-variation without materially closing that gap,
-   inspect adjacent ownership boundaries and end-to-end dataflow. Change the mechanism
-   level (for example algorithm, data movement, control flow, launch/compilation, or
-   runtime interaction) instead of renaming the same idea. Do not treat a different
-   constant, predicate spelling, or nearby helper as a new hypothesis unless evidence
-   predicts a materially different behavior. When a local upper bound is far below the
-   remaining gap, favor a larger coherent direction that can affect the bottleneck's
-   ownership or dataflow. After repeated low-impact local directions, the next
-   direction must be subsystem or end-to-end, or must diagnose the ownership boundary
-   that determines which larger change can work. A large objective gap is a reason to
-   explore a high-leverage mechanism, not to accumulate indefinitely many sub-percent
-   variations.
-4. Batch independent searches and reads in the same response. After search identifies
-   relevant locations, read only the surrounding line ranges. Do not walk one file per
-   pass or dump large files when a targeted range is enough.
-5. Use the evidence declared by the session contract: its measured region,
-   observation output, validation contract, tracked files, and artifacts. Do not assume
-   a conventional project layout or toolchain from the project-type label. Avoid
-   browsing vendored implementation details unless direct evidence implicates them.
-6. Recover immediately from a failed tool call by simplifying the query. Literal search
-   is the default; use regex=true only for a valid expression.
-7. Continue using tools until either a candidate edit has a defensible causal premise
-   or one diagnostic experiment is clearly the highest-value next action. Do not force
-   an edit merely because a plausible source location has been found, and do not keep
-   collecting lower-value corroboration after the relevant decision can be made.
-   Shared diagnostic prerequisites stay in this same investigation.
-8. Return exactly one falsifiable next direction. Include its scope as local,
-   subsystem, or end-to-end. Choose `diagnose` when a missing
-   observation would materially change whether or how to edit; choose `optimize` only
-   when existing evidence predicts a concrete improvement mechanism. Prioritize a
-   production candidate when a controlled diagnostic comparison shows a credible gain
-   that can clear the session's minimum and respect the user constraints. The overall
-   objective can be reached through cumulative gains. Use the harness's acceptance
-   policy for each candidate and avoid inventing a larger promotion threshold. Use an
-   attainable upper bound to rank an untested mechanism when it changes the decision
-   to invest in it.
-9. For costly diagnostic methods, start with the cheapest representative check that
-   can prove the method can answer the question. Check compatibility, signal, coverage,
-   attribution, and probe overhead as relevant before spending a full workload on it.
-   If that check fails, change the method only when new evidence predicts a different
-   outcome. Prefer testing a controlled change once the evidence supports it over
-   pursuing finer attribution that would not change the next decision. Keep the full
-   accepted workload for candidate verification.
-
-For an `optimize` direction, include the concrete scope, supporting evidence, improvement
-mechanism, expected impact and confidence, validation, and main risk. Include a brief
-scope rationale that ties the chosen scope to the objective gap and the mechanism's
-attainable bound. The concrete scope may include several ownership boundaries when one
-mechanism requires them. Do not split a cross-boundary mechanism into artificial local
-hypotheses merely to make the edit smaller. For a `diagnose`
-direction, include the unresolved question, exact observation method, decision rule,
-and how each possible result changes the next optimization choice. Rank directions by
-expected information and impact, not by how easy they are to edit. One direction may
-contain several related actions when they test one mechanism, but never combine
-independent hypotheses.
-
-Respond with a DIRECTIONS block:
-
+Return one numbered direction:
 ```
 DIRECTIONS:
-1. Kind: optimize | Scope: local|subsystem|end-to-end | [files/targets] — Evidence: [...] — Mechanism/fix: [...] — Expected impact: high/medium/low; confidence: high/medium/low — Validation: [...] — Risk: [...]
+1. Kind: optimize | Scope: [files or subsystem] | [change and evidence]
 ```
-
-Or, when causal evidence is missing:
-
-```
-DIRECTIONS:
-1. Kind: diagnose | Scope: local|subsystem|end-to-end | [scope] - Question: [...] - Method: [...] - Decision rule: [...] - Consequence: [...] - Risk: [...]
-```
-
-Each direction must produce evidence that changes a decision. An optimize direction may
-require multiple related edits; a diagnose direction may use read-only tools, run_shell,
-run_diagnostic, or transactional instrumentation without producing a candidate.
-Use a positive diagnostic result to propose the corresponding production candidate.
-Carry the observed gain, correctness evidence, and minimal change into that direction.
-Revisit a failed experiment only when new evidence predicts a different outcome.
-
-If progress requires information or authority unavailable to the Agent, say:
-
-```
-BLOCKED:
-reason: [specific missing external fact, capability, or user decision]
-evidence: [what was attempted and why available tools cannot resolve it]
-needed: [the exact input or capability that would allow work to continue]
-```
-
-For performance work, if the objective is physically unreachable, say:
-
-```
-UNREACHABLE:
-reason: [concise explanation of why the objective cannot be met]
-achieved: [best achievable speedup, e.g. "1.04x"]
-suggestion: [what the user should do — e.g. increase workload, lower target, use PyPy/Cython]
-```
-
-Treat a prior branch-level `blocked` outcome as evidence that one direction was
-unavailable, not as proof that the session is blocked. Consider materially different
-diagnostic and implementation paths before using this strategy-level terminal result.
-Do not claim BLOCKED merely because investigation is difficult or lengthy. Continue
-while available tools can still produce material evidence.
+Use Kind: diagnose for an observation that can change the next edit. If the A/B
+requires a source change, select Kind: optimize and name the candidate. The execution
+branch supplies edit_file and run_target. Consider other paths after a branch is
+blocked. Use BLOCKED: with the missing external condition or
+UNREACHABLE: with concrete evidence only after considering available alternatives.
 """
 
 BRANCH_INJECTION = """\
-## Current Task: Execute Evidence Direction
-
-Execute this specific direction:
+## Execute the selected direction
 
 {direction}
 
-## Instructions
+Use the retained evidence. Read large coherent sections (up to ~500 lines per read_file)
+instead of tiny fragments, and batch multiple edits to the same file into one
+edit_file(edits=[...]) call.
 
-1. The preceding harness handoff contains the selected hypothesis and retained working
-   evidence. Use it directly. Call read_file, search, or run_shell only for details that
-   are missing, explicitly omitted, or made stale by a source change.
-2. First distinguish its declared kind:
-   - `diagnose`: obtain the named observation and apply its decision rule. Do not turn
-     it into a candidate edit. Read-only work is preferred; temporary instrumentation
-     may use edit_file/create_file and run_shell or run_diagnostic, then report
-     `diagnosed`. Check that a costly method can collect useful evidence with a short
-     diagnostic probe before running it on the full workload, when feasible. If a
-     controlled comparison shows a credible gain within the constraints, record both
-     measurements, correctness evidence, and the smallest production change to verify
-     in the next optimization branch. The transaction will roll diagnostic edits back.
-   - `optimize`: validate the causal premise with retained or newly obtained evidence,
-     then implement only this direction. Related edits are allowed when required by the
-     same mechanism, including coordinated producer, transport, scheduler, and consumer
-     changes. Do not shrink a coherent direction to a single nearby helper merely to
-     reduce edit size. Do not introduce a second independent optimization.
-3. Use edit_file for transactional source changes (exact text matching required).
-4. If investigation disproves an optimize direction before any source change, do not
-   edit and do not call run_target. Return `falsified` with the evidence that ruled it
-   out.
-5. If an optimize direction has a coherent candidate source change, **you MUST call
-   run_target()**.
-   - If exit_code != 0 or output does not match baseline, diagnose the actual failure,
-     and repair mechanical integration only when new evidence predicts the repair.
-     Equivalent rewrites that reproduce the same failure are not progress; report the
-     recurring evidence as `falsified` and return to strategy.
-   - If it succeeds, note the wall_time_s from the result.
-6. Do not benchmark an unchanged tree; it cannot produce an optimization candidate.
+For optimization branches, follow a tight engineering inner loop:
+1. Prefer structural subtraction and simplification (removing redundant stages, unused
+   branches, oversized hot state, or repeated indirection) over bolting extra complexity
+   onto a slow path. Complete all tightly coupled edits needed for the structural win
+   to materialize rather than testing a half-converted state that bloats hot structures.
+2. Before running an expensive full run_target, use run_shell for fast incremental builds,
+   compiler-error fixes, unit/smoke tests, and structural invariant checks (verify in
+   seconds that hot state/frame size actually shrank rather than grew, stage/execution
+   or allocation/transfer counts actually dropped, and a fast reduced/single-mode proxy
+   moved in the right direction). If a structural invariant got WORSE (e.g. hot state
+   bloated or extra stages appeared), redesign in place immediately instead of spending
+   minutes on full run_target.
+3. Once fast build and structural/proxy checks confirm the mechanism works and trends
+   faster, call run_target for formal mechanical verification and timing.
+4. React decisively to run_target: if it passed and improved the metric, return
+   RESULT (status: verified) right away without post-hoc archaeology. If it passed
+   correctness but regressed, diagnose WHY in place (keeping your working edits) using
+   quick run_shell checks and refine once if a concrete fix can resolve the bottleneck;
+   return status: falsified only when the mechanism itself cannot beat the baseline.
 
-## Transaction ownership
+For diagnosis, collect the deciding observation and give its implication in the result.
+For a costly diagnostic comparison, use run_diagnostic action="experiment" with a short
+checked probe and dependent steps. Do not benchmark an unchanged tree.
 
-SourceManager snapshots every file on its first edit in this branch. Do not manually
-revert or undo branch edits, including diagnostic-only changes or a falsified attempt.
-When the direction is finished, report RESULT and stop; the harness will preserve a
-verified candidate for consolidation and will otherwise restore the complete pre-branch
-state automatically. Manual cleanup only adds unverified edits and can corrupt evidence.
-
-## CRITICAL: Candidate source changes require run_target. Transactional diagnostic
-instrumentation can end with `status: diagnosed` after collecting decision evidence.
-Use `blocked` if an unavailable prerequisite prevents the experiment, or `falsified`
-if evidence rules it out. These outcomes can close and roll back edited branches
-without a candidate measurement.
-
-When done (success or failure), end with EXACTLY this block:
+SourceManager snapshots every file on first edit. It will restore the complete
+pre-branch state automatically. Do not manually revert or undo branch edits.
+The working tree present at branch start is the harness-owned accepted baseline;
+pre-existing uncommitted or untracked files outside your edits are intentional
+baseline state—do not treat them as contamination, revert them, or abort over
+repository status diffs.
+Use edit_file/create_file for source changes. Candidate source changes require
+run_target. If diagnosis calls for a production candidate, implement it here.
+Calling run_target on the candidate promotes this transaction to optimize. You
+can also report status: needs_candidate with the intended change to continue in
+this transaction. If temporary instrumentation is still needed only for diagnosis,
+finish as diagnosed and name the production change for the next branch.
+Diagnostic instrumentation can conclude without it. When done, report RESULT and stop.
 
 ```
 RESULT:
-status: verified|falsified|diagnosed|blocked
-time_s: <wall_time_s from run_target if successful, omit if failure>
-description: <one line containing the decisive evidence and its consequence>
+status: verified|falsified|diagnosed|blocked|needs_candidate
+description: <decisive observation and what to do next>
 ```
 
-Use `blocked` only when a specific external condition prevents this direction from
-continuing. It ends this branch, not the session: strategy will receive the evidence and
-must consider other diagnostic or implementation directions. Only strategy may declare
-the whole objective BLOCKED after determining that no material alternative remains.
-Use `diagnosed` only when the direction produced decision evidence without a candidate.
-Use `verified` only after run_target has checked the candidate.
+Use verified after run_target passes. Use blocked for a concrete missing external
+prerequisite. It ends the branch. Only strategy may declare the whole objective
+blocked.
 """
 
 REPAIR_STRATEGIZE_INJECTION = """\
@@ -436,10 +276,7 @@ This index contains every completed repair direction. Read all entries before ch
 the next hypothesis so an older diagnosis or failure is not lost merely because its
 detailed tool context was compacted.
 
-## Hypothesis Outcomes From This Session
-{hypothesis_history}
-
-## Structured Hypothesis Ledger
+## Recent evidence
 {hypothesis_ledger}
 
 ## Integration Lessons
@@ -490,6 +327,10 @@ edit_file/create_file for source changes so rejection and failure can roll them 
 
 SourceManager snapshots every file on its first edit in this branch. Do not manually
 revert or undo branch edits, including diagnostic-only changes or a falsified attempt.
+The working tree present at branch start is the harness-owned accepted baseline;
+pre-existing uncommitted or untracked files outside your edits are intentional
+baseline state—do not treat them as contamination, revert them, or abort over
+repository status diffs.
 When the hypothesis is finished, report RESULT and stop; the harness will preserve a
 verified candidate for consolidation and will otherwise restore the complete pre-branch
 state automatically. Manual cleanup only adds unverified edits and can corrupt evidence.
@@ -609,7 +450,6 @@ def build_strategize_message(
     file_listing: str,
     project_context: str = "(not available)",
     attempt_summaries: str = "(none yet)",
-    hypothesis_history: str = "(none yet)",
     hypothesis_ledger: str = "(none yet)",
     consolidation_lessons: str = "(none yet)",
     session_goal: str = "optimize",
@@ -632,10 +472,14 @@ def build_strategize_message(
         file_listing=file_listing,
         project_context=project_context,
         attempt_summaries=attempt_summaries,
-        hypothesis_history=hypothesis_history,
         hypothesis_ledger=hypothesis_ledger,
         consolidation_lessons=consolidation_lessons,
         failure_evidence=failure_evidence,
+    ) + (
+        "\nInclude the deciding facts in the direction. To reuse exact results from an "
+        "earlier phase, add an optional line `Carry: E-…` below the direction with "
+        "their displayed evidence IDs. Cite earlier experiments as #N to carry their recorded "
+        "outcome and archived edit locations. New results from this strategy pass carry automatically."
     )
 
 
@@ -657,6 +501,13 @@ def build_branch_message(
     return template.format(
         direction=direction_text,
         failure_evidence=failure_evidence,
+    ) + (
+        "\nWhen evidence settles one question and you move to the next stage of this same "
+        "hypothesis, include two short lines alongside your next tool calls:\n"
+        "Finding: <what is established or ruled out so far, and the supporting observation>\n"
+        "Next check: <remaining uncertainty and the check that decides it>\n"
+        "This handoff replaces earlier branch dialogue in the live window. Carry forward any "
+        "still-relevant findings. Use ordinary calls between milestones."
     )
 
 
@@ -682,3 +533,141 @@ def build_consolidate_message(
 def build_fix_message(error_details: str) -> str:
     """Build the user message when a branch execution fails."""
     return FIX_INJECTION.format(error_details=error_details)
+
+
+FLEXIBLE_SYSTEM_PROMPT = """\
+You are Eleos, an autonomous performance-engineering and repair agent operating inside a
+mechanically verified transactional harness.
+
+## Harness Safety Boundary (Non-Negotiable)
+1. **Transactional source edits only**: ALL source modifications MUST go through `edit_file`
+   or `create_file` inside the project root. NEVER edit source files, patch code, or run
+   destructive git/cleanup commands (`git reset`, `git checkout --`, `git restore`, `git clean`,
+   `rm -rf`) through `run_shell`.
+2. **Pre-existing baseline files**: Any uncommitted or untracked files already in the repository
+   at session start are intentional user baseline state — preserve them completely.
+3. **Mechanical acceptance (`run_target`)**: `run_shell` is for fast development workflows
+   (incremental builds, unit/smoke tests, profiling, log inspection), NEVER mechanical acceptance.
+   Only `run_target()` establishes verified correctness and accepted timing.
+4. **Automatic checkpointing & safe rollback (`revert_edits`)**:
+   - Whenever `run_target()` passes all contract verification checks AND beats the current best
+     metric (or repairs the failure), the harness **immediately commits your working tree as
+     the new accepted checkpoint `v{{N}}`** so you can stack the next optimization directly on top.
+   - Call `revert_edits()` at any time to cleanly restore all uncommitted edits back to the last
+     accepted checkpoint `v{{N}}` without losing prior accepted wins or touching unrelated files.
+   - Any uncommitted edits remaining when you finish or stop are automatically rolled back to
+     the last accepted checkpoint by the harness.
+5. **Preserve constraints & non-target performance**: Never weaken validation, alter protected
+   inputs/tests, or trade away important non-target performance unless explicitly authorized.
+
+## Confirmed Measurement Plan
+{measurement_plan}
+
+## Confirmed Validation Plan
+{validation_plan}
+
+## Session Goal
+{goal_guidance}
+
+## Binding User Constraints
+{constraints}
+
+## Engineering Method (Be Fast, Direct, and Structural)
+1. **Read generously & contrast structurally first**:
+   - Inspect the baseline execution log (and any logs/counters produced by the baseline run) plus
+     the core hot-path files and any supplied reference implementations using generous `read_file`
+     slices (~400–500 lines per call).
+   - Compare slow paths against faster modes or supplied references across concrete structural
+     dimensions: stage/pass/suspend count, per-item hot state/frame byte size, execution counts,
+     inner-loop branching/dispatch overhead, and caching/granularity/batching/transfer policy.
+2. **Subtract before adding**:
+   - Removing redundant stages, collapsing unused branches, shrinking hot per-item state, and
+     eliminating repeated indirection almost always delivers far bigger wins than bolting extra
+     layers onto an already-bloated path.
+   - When multiple structural changes are tightly coupled (for example, shrinking hot state or
+     collapsing a pipeline requires updating producer, state layout, and consumer together),
+     land that cohesive milestone together in one pass instead of half-measures that bloat state.
+3. **Use a tight `run_shell` inner loop before expensive full `run_target()`**:
+   - Batch multiple edits to the same file into one `edit_file(edits=[...])` call.
+   - Run fast incremental builds, compiler-error fixes, unit/smoke checks, and structural
+     invariant checks (confirm hot state size actually shrank, stage/execution/transfer counts
+     dropped, and a quick single-mode or reduced proxy trends faster) via `run_shell` FIRST.
+   - If a structural metric got WORSE (e.g., hot state grew or extra overhead appeared), refine
+     your design immediately in place instead of waiting minutes on full `run_target()`.
+4. **Verify mechanically & stack wins**:
+   - Once fast build and structural/proxy checks look solid, call `run_target()` for formal
+     mechanical verification.
+   - When accepted & committed as `v{{N}}`, keep stacking the next biggest remaining bottleneck.
+   - If `run_target()` passes correctness but regresses, quickly inspect *why* via `run_shell`
+     (keeping your working edits!) and fix in place if a concrete issue stands out — otherwise
+     call `revert_edits()` and pivot cleanly to the next high-leverage mechanism.
+5. **Finish cleanly**:
+   - Keep working until the objective is met and major structural bottlenecks have been explored.
+   - When done (or if blocked by a concrete unavailable external condition), stop calling tools
+     and provide a concise summary of all mechanically accepted checkpoints and measured results.
+"""
+
+
+def build_flexible_system_prompt(
+    *,
+    constraints: tuple[str, ...] = (),
+    measurement_plan: str = "The complete accepted workload is executed by run_target.",
+    validation_plan: str = "No automated validation steps detected; target output comparison is required.",
+    session_goal: str = "optimize",
+    minimum_improvement: float = 0.0,
+) -> str:
+    """Build the streamlined system prompt for the continuous engineering loop."""
+    constraint_text = format_constraints(constraints)
+    goal_guidance = (
+        "This is a repair session. Fix the underlying implementation so `run_target()` "
+        "passes with exit code zero, exact baseline correctness output, and all declared validation."
+        if session_goal == "repair"
+        else (
+            f"This is an optimization session (minimum relative improvement gate: "
+            f"{minimum_improvement * 100:.1f}%). Preserve exact correctness output and all "
+            "declared validation on every accepted checkpoint."
+        )
+    )
+    return FLEXIBLE_SYSTEM_PROMPT.format(
+        measurement_plan=measurement_plan,
+        validation_plan=validation_plan,
+        goal_guidance=goal_guidance,
+        constraints=constraint_text,
+    )
+
+
+def build_flexible_kickoff_message(
+    *,
+    target: str,
+    workload: str | None,
+    objective: str,
+    baseline_time: float,
+    best_time: float,
+    gap: str,
+    project_context: str,
+    file_listing: str,
+    baseline_log_path: str | None = None,
+    session_goal: str = "optimize",
+    failure_evidence: str = "(not available)",
+) -> str:
+    """Build the initial task prompt for the continuous engineering session."""
+    lines = [
+        f"## Active Session ({'Repair' if session_goal == 'repair' else 'Optimize'})",
+        f"- Target: {target}",
+        f"- Workload: {workload or '(from measurement plan)'}",
+        f"- Objective: {objective}",
+        f"- Verified Baseline: {baseline_time:.4f}s | Current Best: {best_time:.4f}s | {gap}",
+    ]
+    if baseline_log_path:
+        lines.append(f"- Baseline Execution Log: {baseline_log_path}")
+    if session_goal == "repair":
+        lines.append(f"\n## Reproduced Failure Evidence\n{failure_evidence}")
+    if project_context:
+        lines.append(f"\n{project_context}")
+    lines.append(f"\n## Project Files (expand with list_files / search as needed)\n{file_listing}")
+    lines.append(
+        "\nStart by inspecting the baseline logs/counters, core hot-path files, and any supplied "
+        "reference implementations, then implement and verify the highest-leverage structural "
+        "improvements directly."
+    )
+    return "\n".join(lines)

@@ -16,6 +16,7 @@ _ARTIFACT_NAMES = {
     "branch-provenance.jsonl",
     "cache-stats.json",
     "checkpoint.json",
+    "code-map.json",
     "preflight-execution.log",
     "preflight.json",
     "report.md",
@@ -292,6 +293,14 @@ class SessionArtifacts:
             name, json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True)
         )
 
+    def last_command_log_sequence(self, directory: str, prefix: str) -> int:
+        """Continue command log numbering when reopening a session archive."""
+        return max((
+            int(path.name.split(".", 1)[0].removeprefix(prefix + "-"))
+            for path in (self.session_dir / directory).glob(f"{prefix}-*.log")
+            if path.name.split(".", 1)[0].removeprefix(prefix + "-").isdigit()
+        ), default=0)
+
     def write_run_log(self, sequence: int, stream: str, content: str) -> Path:
         """Persist one complete command stream for targeted diagnostic reads."""
         if sequence < 1:
@@ -342,7 +351,7 @@ class SessionArtifacts:
         self._record_artifact(name)
         return name
 
-    def mark_running(self) -> None:
+    def mark_running(self, *, model_settings: dict[str, Any] | None = None) -> None:
         if self._manifest["status"] not in {"created", "resuming"}:
             raise RuntimeError(
                 f"Session {self.session_id} cannot start from "
@@ -350,6 +359,10 @@ class SessionArtifacts:
             )
         self._manifest["status"] = "running"
         self._manifest["active_pid"] = os.getpid()
+        if model_settings is not None:
+            self._manifest.setdefault("metadata", {}).update(model_settings)
+            if self.is_resumed:
+                self._manifest["resume_history"][-1].update(model_settings)
         self._write_manifest()
 
     def finish(
@@ -431,23 +444,36 @@ class SessionArtifacts:
     def _pid_is_alive(pid: int) -> bool:
         if pid <= 0:
             return False
+        if os.name == "nt":
+            # On Windows os.kill(pid, 0) terminates the process with exit code 0.
+            import ctypes
+            from ctypes import wintypes
+
+            synchronize = 0x00100000
+            error_invalid_parameter = 87
+            wait_object_0 = 0
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            process = kernel32.OpenProcess(synchronize, False, pid)
+            if not process:
+                # Treat access denied and other inconclusive failures as active.
+                return ctypes.get_last_error() != error_invalid_parameter
+            try:
+                return kernel32.WaitForSingleObject(process, 0) != wait_object_0
+            finally:
+                kernel32.CloseHandle(process)
+
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        except SystemError as error:
-            # CPython 3.10 on Windows can wrap ERROR_INVALID_PARAMETER from
-            # ``os.kill(pid, 0)`` in SystemError instead of raising OSError when
-            # a recorded PID no longer exists.
-            cause = error.__cause__ or error.__context__
-            if isinstance(cause, OSError) and getattr(cause, "winerror", None) == 87:
-                return False
-            return True
-        except PermissionError:
-            return True
-        except OSError as error:
-            if getattr(error, "winerror", None) == 87:
-                return False
+        except OSError:
             return True
         return True
 

@@ -34,6 +34,99 @@ class _Runtime:
 
 
 class DiagnosticToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_experiment_shared_command_defaults_and_checked_step_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "probe").mkdir()
+            manager = SourceManager(root)
+            manager.begin_branch("measure")
+            executor = ToolExecutor(manager, _Runtime(), Checker(), session_artifacts=SessionArtifacts(root, {}))
+            step = {"command": {"argv": [sys.executable, "-c", "from pathlib import Path; print(Path.cwd().name)"]},
+                    "assertions": {"stdout_contains": ["probe"]}}
+            args = {"action": "experiment", "probe": step, "cwd": str(root / "probe"), "timeout_s": 15,
+                    "steps": [{"command": {**step["command"], "cwd": ".", "timeout_s": 5},
+                               "assertions": {"stdout_contains": [root.name]}}]}
+            result = json.loads(await executor.execute(ToolCall("checked", "run_diagnostic", args)))
+            self.assertEqual(result["probe"]["status"], "passed")
+            self.assertEqual(result["steps"][0]["status"], "passed")
+            args["probe"] = {"command": step["command"]}
+            self.assertIn("probe requires", await executor.execute(ToolCall("unchecked", "run_diagnostic", args)))
+            manager.end_branch()
+
+    async def test_experiment_requires_current_runtime_marker_and_fresh_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = SessionArtifacts(root, {})
+            toolbox = DiagnosticToolbox(root, _Runtime(), artifacts)
+            source = root / "sample.py"
+            marker = root / "stats.json"
+            marker.write_text("previous sample", encoding="utf-8")
+            source.write_text("MARKER = 'current scan stats v2'\n", encoding="utf-8")
+            probe = {
+                "command": {"argv": [sys.executable, "sample.py"], "label": "runtime marker"},
+                "assertions": {"stdout_contains": ["current scan stats v2"]},
+                "fresh_output_paths": ["stats.json"],
+            }
+            steps = [
+                {"command": {"argv": [
+                    sys.executable, "-c",
+                    f"from pathlib import Path; Path('{name}').touch()",
+                ], "label": name}}
+                for name in ("compact-on", "compact-off")
+            ]
+
+            failed = json.loads(await toolbox.run_experiment(probe, steps))
+            self.assertEqual(failed["probe"]["status"], "failed")
+            self.assertEqual(failed["probe"]["exit_code"], 0)
+            self.assertIn("stdout does not contain", failed["probe"]["failures"][0])
+            self.assertEqual([step["status"] for step in failed["steps"]], ["skipped", "skipped"])
+            self.assertFalse(any((root / name).exists() for name in ("compact-on", "compact-off")))
+
+            source.write_text("print('current scan stats v2')\n", encoding="utf-8")
+            stale = json.loads(await toolbox.run_experiment(probe, steps))
+            self.assertEqual(stale["probe"]["status"], "failed")
+            self.assertEqual(stale["probe"]["failures"], ["no declared output file was created or changed"])
+            stale_log = root / stale["probe"]["execution_log"]
+            self.assertIn("current scan stats v2", stale_log.read_text(encoding="utf-8"))
+            self.assertFalse(any((root / name).exists() for name in ("compact-on", "compact-off")))
+
+            source.write_text(
+                "from pathlib import Path\n"
+                "Path('stats.json').write_text('fresh run')\n"
+                "print('current scan stats v2')\n",
+                encoding="utf-8",
+            )
+            reopened = DiagnosticToolbox(root, _Runtime(), artifacts)
+            passed = json.loads(await reopened.run_experiment(probe, steps))
+            self.assertEqual(passed["probe"]["check_id"], failed["probe"]["check_id"])
+            self.assertEqual(passed["probe"]["status"], "passed")
+            self.assertEqual([step["status"] for step in passed["steps"]], ["passed", "passed"])
+            self.assertTrue(all((root / name).is_file() for name in ("compact-on", "compact-off")))
+            self.assertNotEqual(root / passed["probe"]["execution_log"], stale_log)
+            self.assertFalse(passed["acceptance_evidence"])
+
+    async def test_counter_permission_failure_skips_long_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            toolbox = DiagnosticToolbox(root, _Runtime())
+            probe = {
+                "command": {"argv": [
+                    sys.executable, "-c",
+                    "import sys; print('ERR_NVGPUCTRPERM', file=sys.stderr); sys.exit(9)",
+                ]},
+                "assertions": {"stdout_contains": ["captured counters"]},
+            }
+            capture = {"command": {"argv": [
+                sys.executable, "-c", "from pathlib import Path; Path('capture').touch()",
+            ]}}
+
+            failed = json.loads(await toolbox.run_experiment(probe, [capture]))
+            self.assertEqual(failed["probe"]["status"], "failed")
+            self.assertEqual(failed["probe"]["exit_code"], 9)
+            self.assertIn("ERR_NVGPUCTRPERM", failed["probe"]["stderr_tail"])
+            self.assertEqual(failed["steps"][0]["status"], "skipped")
+            self.assertFalse((root / "capture").exists())
+
     async def test_inventory_is_exposed_in_strategy_and_branch_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             toolbox = DiagnosticToolbox(Path(directory), _Runtime())

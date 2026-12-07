@@ -27,9 +27,10 @@ from eleos.core.transcript import TranscriptRecorder
 from eleos.core.user_input import UserInputMailbox
 from eleos.web_inputs import available_models, load_baseline_kit, pick_native_folder
 from eleos.engine.events import EventKind
-from eleos.engine.session import EngineSession
+from eleos.engine.session import EngineConfig, EngineSession
 from eleos.engine.setup import SetupAssistant, SetupProgress, SetupState
 from eleos.core.constraints import normalize_constraints
+from eleos.core.hypotheses import HypothesisLibrary
 from eleos.projects import OptimizationMode, PlanOverrides
 
 
@@ -181,6 +182,11 @@ class WebJob:
     def snapshot(self) -> dict:
         with self.lock:
             started, finished = self.started, self.finished
+            checkpoint = self.artifacts.session_dir / "checkpoint.json" if self.artifacts else None
+            try:
+                exploration_version = str(checkpoint.stat().st_mtime_ns) if checkpoint else ""
+            except OSError:
+                exploration_version = ""
             payload = {
                 "status": self.status,
                 "phase": self.phase,
@@ -202,6 +208,7 @@ class WebJob:
                 }),
                 "logs": list(self.logs[-600:]),
                 "rounds": list(self.rounds[-100:]),
+                "exploration_version": exploration_version,
                 "state": dict(self.state),
                 "setup_state": self.setup.state.value if self.setup else None,
                 "setup_recovery": bool(
@@ -272,27 +279,31 @@ class WebJob:
             self.state = {}
             self.setup = None
             self.engine = None
-            self.artifacts = SessionArtifacts(self.project_dir, {
-                "title": options.get("objective") or options.get("target") or "Web session",
-                "target": options.get("target"),
-                "workload": options.get("workload"),
-                "objective": options.get("objective"),
-                "model": options.get("model"),
-                "reasoning_effort": options.get("reasoning_effort"),
-                "optimization_mode": options.get("mode"),
-                "web_started": True,
-            })
-            self.transcript = TranscriptRecorder(self.artifacts)
-            self.session_id = self.artifacts.session_id
-            self.transcript.record("session_start", {
-                "actor": "harness",
-                "source": "web",
-                "project_dir": str(self.project_dir),
-                "options": _jsonable({
-                    key: value for key, value in options.items()
-                    if key not in {"api_key", "initial_context"}
-                }),
-            })
+            self.artifacts = None
+            self.transcript = None
+            self.session_id = None
+            if not options.get("resume"):
+                self.artifacts = SessionArtifacts(self.project_dir, {
+                    "title": options.get("objective") or options.get("target") or "Web session",
+                    "target": options.get("target"),
+                    "workload": options.get("workload"),
+                    "objective": options.get("objective"),
+                    "model": options.get("model"),
+                    "reasoning_effort": options.get("reasoning_effort"),
+                    "optimization_mode": options.get("mode"),
+                    "web_started": True,
+                })
+                self.transcript = TranscriptRecorder(self.artifacts)
+                self.session_id = self.artifacts.session_id
+                self.transcript.record("session_start", {
+                    "actor": "harness",
+                    "source": "web",
+                    "project_dir": str(self.project_dir),
+                    "options": _jsonable({
+                        key: value for key, value in options.items()
+                        if key not in {"api_key", "initial_context"}
+                    }),
+                })
             self.thread = threading.Thread(target=self._thread_main, name="eleos-web-job", daemon=True)
             self.thread.start()
         self._broadcast("snapshot")
@@ -343,11 +354,15 @@ class WebJob:
             os.environ["OPENAI_API_BASE"] = str(options["api_base"])
         if options.get("resume"):
             self.phase = "running"
-            self.engine = EngineSession.from_archive(self.project_dir, str(options["resume"]), user_input=self.user_input)
+            engine = EngineSession.from_archive(self.project_dir, str(options["resume"]), user_input=self.user_input)
+            engine.config = self._apply_model_selection(engine.config)
+            self.engine = engine
             self.artifacts = self.engine._session_artifacts
             self.transcript = TranscriptRecorder(self.artifacts)
             self.session_id = self.artifacts.session_id
-            self.log(f"Resuming session {self.session_id} from its last safe checkpoint.")
+            config = self.engine.config
+            self.log(f"Resuming session {self.session_id} with {config.model} "
+                     f"(reasoning effort: {config.reasoning_effort or 'provider default'}).")
             await self._start_engine_task()
         else:
             self.phase = "init"
@@ -415,17 +430,25 @@ class WebJob:
         self.log("Context queued for the next LLM request.")
         return
 
+    def _apply_model_selection(self, config: EngineConfig) -> EngineConfig:
+        model = self.options.get("model") or config.model
+        effort = self.options.get("reasoning_effort", config.reasoning_effort)
+        separate_observer = config.observer_model and config.observer_model != config.model
+        return replace(
+            config, model=model, reasoning_effort=effort,
+            observer_model=self.options.get("observer_model") or (
+                config.observer_model if separate_observer else model
+            ),
+            observer_reasoning_effort=config.observer_reasoning_effort if separate_observer else effort,
+        )
+
     async def _handle_setup_reply(self, reply) -> None:
         self._persist_setup_transcript()
         if reply.config is not None:
-            config = reply.config
+            config = self._apply_model_selection(reply.config)
             options = self.options
             config = replace(
                 config,
-                model=options.get("model") or config.model,
-                observer_model=options.get("observer_model") or options.get("model") or config.model,
-                reasoning_effort=options.get("reasoning_effort") or config.reasoning_effort,
-                observer_reasoning_effort=options.get("reasoning_effort") or config.observer_reasoning_effort,
                 cache_enabled=bool(options.get("cache_enabled", True)),
                 plan_overrides=options.get("plan_overrides") or config.plan_overrides,
                 benchmark_runs=(
@@ -730,6 +753,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "项目目录不存在。"}, 400)
                 return
             self._json({"sessions": _sessions(root)})
+            return
+        if parsed.path == "/api/exploration":
+            query = parse_qs(parsed.query)
+            root = Path(query.get("project_dir", [str(self.job.project_dir)])[0]).expanduser().resolve()
+            session = query.get("session_id", [""])[0]
+            sessions = (root / ".eleos" / "sessions").resolve()
+            directory = (sessions / session).resolve()
+            if not session or Path(session).name != session or directory.parent != sessions:
+                self._json({"error": "Invalid session ID"}, 400)
+                return
+            manifest = SessionArtifacts._read_json(directory / "session.json")
+            if manifest.get("session_id") != session:
+                self._json({"error": "Unknown session"}, 404)
+                return
+            saved = SessionArtifacts._read_json(directory / "checkpoint.json").get("agent", {})
+            tree = saved.get("exploration")
+            through = tree.get("legacy_through", 0) if tree else saved.get("hypothesis_sequence", 0)
+            legacy = []
+            if through:
+                legacy = [{"sequence": r.sequence, "variant": r.direction, "status": r.status,
+                           "outcome": r.description, "time_s": r.candidate_time_s}
+                          for r in HypothesisLibrary(root).session_records(session) if r.sequence <= through]
+            self._json({"session_id": session, "tree": tree, "legacy": legacy})
             return
         if parsed.path == "/api/events":
             queue = self.job.subscribe()

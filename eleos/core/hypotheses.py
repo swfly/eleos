@@ -7,10 +7,12 @@ import hashlib
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from eleos.core.session_artifacts import redact_sensitive_text
 
 
 _STATUSES = {
@@ -22,6 +24,7 @@ _STATUSES = {
     "inconclusive",
     "blocked",
     "rejected_by_user",
+    "stopped_by_user",
 }
 
 _DIRECTION_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
@@ -103,7 +106,7 @@ def compact_attempt_summary(
     *,
     limit: int = _ATTEMPT_SUMMARY_CHARS,
 ) -> str:
-    """Build a bounded fallback summary from one direction and its outcome."""
+    """Build a bounded summary from one direction and its outcome."""
     if limit < 80:
         raise ValueError("attempt summary limit is too small")
     scope_limit = min(72, max(32, limit // 2))
@@ -142,7 +145,12 @@ class HypothesisRecord:
     candidate_id: str | None = None
     created_at: str = ""
     updated_at: str = ""
-    schema_version: int = 4
+    schema_version: int = 5
+    diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    next_action: str = ""
+    work: dict[str, Any] = field(default_factory=dict)
+    exploration_direction_id: str | None = None
+    method_session_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -170,7 +178,7 @@ class HypothesisLibrary:
             ),
             created_at=(existing.created_at if existing else record.created_at) or now,
             updated_at=now,
-            schema_version=max(4, record.schema_version),
+            schema_version=max(5, record.schema_version),
         )
         self._directory.mkdir(parents=True, exist_ok=True)
         destination = self._path(record.hypothesis_id)
@@ -217,8 +225,9 @@ class HypothesisLibrary:
         query: str = "",
         status: str | None = None,
         limit: int = 10,
+        session_id: str | None = None,
     ) -> list[HypothesisRecord]:
-        """Return recent records matching all query terms and an optional status."""
+        """Return recent records matching all query terms and optional status/session."""
         if status is not None and status not in _STATUSES:
             raise ValueError(f"Invalid hypothesis status: {status!r}")
         terms = query.casefold().split()
@@ -228,6 +237,8 @@ class HypothesisLibrary:
         for path in self._directory.glob("*.json"):
             record = self.get(path.stem)
             if record is None or (status is not None and record.status != status):
+                continue
+            if session_id is not None and record.session_id != session_id:
                 continue
             searchable = " ".join(
                 (record.direction, record.description, record.summary)
@@ -261,6 +272,110 @@ class HypothesisLibrary:
                     observations.append({k: v for k, v in row.items() if k != "environment"})
         return observations
 
+    def archived_edits(
+        self, record: HypothesisRecord, index: int | None, offset: int = 0,
+    ) -> dict[str, Any]:
+        """Read the ordered transactional edit history, including rolled-back probes."""
+        self._validate_id(record.session_id)
+        sessions = (self._directory.parent / "sessions").resolve()
+        path = (sessions / record.session_id / "branch-provenance.jsonl").resolve()
+        if path.is_relative_to(sessions) and path.is_file():
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict) or row.get("session_id") != record.session_id:
+                        continue
+                    if row.get("hypothesis_sequence") != record.sequence:
+                        continue
+                    edits = row.get("edits") or []
+                    if index is None:
+                        files: dict[str, list[int]] = {}
+                        created: dict[str, int] = {}
+                        for number, edit in enumerate(edits):
+                            files.setdefault(edit["path"], []).append(number)
+                            if "create" in edit:
+                                created[edit["path"]] = number
+                        return {"status": "available", "outcome": row.get("outcome"),
+                                "edit_count": len(edits), "file_edit_indices": files,
+                                "created_file_indices": created}
+                    if not 0 <= index < len(edits):
+                        return {"status": "index_out_of_range", "edit_count": len(edits)}
+                    # Split large replacements by character offset so individual
+                    # pages fit the live tool window, even for generated probes.
+                    edit = edits[index]
+                    fields = {k: v for k, v in edit.items() if k in {"create", "search", "replace"}}
+                    end = offset + 2000
+                    return {
+                        "status": "available", "edit_index": index, "path": edit["path"],
+                        "offset": offset, "next_offset": end if any(len(v) > end for v in fields.values()) else None,
+                        "edit": {k: v[offset:end] for k, v in fields.items()},
+                    }
+        return {"status": "no_archived_edits", "hypothesis_id": record.hypothesis_id}
+
+    def branch_reference(self, record: HypothesisRecord) -> str:
+        """Supply a cited experiment's outcome and the exact edits needed to reuse it."""
+        ref = f"#{record.sequence}"
+        lines = [f"Earlier {ref} [{record.status}]. Recorded outcome: {(record.description or record.summary)[:600]}"]
+        try:
+            archive = self.archived_edits(record, None)
+        except (OSError, UnicodeError, TypeError, KeyError, ValueError):
+            lines.append("The archived edit index could not be read.")
+            return "\n".join(lines)
+        if archive.get("edit_count"):
+            lines.append(
+                f"Historical transaction ({archive['edit_count']} edits). Check current source before reuse. "
+                f'inspect_hypothesis(hypothesis_id="{ref}", view="edits", edit_index=...)'
+            )
+            created = archive["created_file_indices"]
+            indices = dict(created)
+            for path, edit_indices in archive["file_edit_indices"].items():
+                indices.setdefault(path, edit_indices[0])
+            for path, index in list(indices.items())[:5]:
+                operation = "created" if path in created else "edited"
+                lines.append(f"  edit_index={index} {operation} {path[:200]}")
+        return "\n".join(lines)
+
+    def artifacts(self, record: HypothesisRecord) -> dict[str, Any]:
+        """Return usable project-relative archive paths and identify missing logs."""
+        self._validate_id(record.session_id)
+        project = self._directory.parent.parent
+        sessions = project / ".eleos" / "sessions"
+        archive_path = sessions / record.session_id
+        archive = archive_path.resolve()
+        if not archive.is_relative_to(sessions.resolve()) or not archive.is_dir():
+            return {"archive": {"status": "missing"}, "logs": []}
+        logs = dict.fromkeys(record.work.get("execution_logs", ()))
+        failed_target = record.work.get("last_failed_target") or {}
+        if failed_target.get("execution_log"):
+            logs[failed_target["execution_log"]] = None
+        for experiment in record.diagnostics:
+            for step in (experiment["probe"], *experiment["steps"]):
+                if step.get("execution_log"):
+                    logs[step["execution_log"]] = None
+        result = {
+            "archive": {"status": "available", "path": archive_path.relative_to(project).as_posix()},
+            "logs": [
+                {
+                    "path": path,
+                    "status": "available" if (
+                        (project / path).resolve().is_relative_to(archive)
+                        and (project / path).is_file()
+                    ) else "missing",
+                }
+                for path in logs
+            ],
+        }
+        provenance = archive / "branch-provenance.jsonl"
+        if provenance.is_file():
+            result["branch_provenance"] = {
+                "path": provenance.relative_to(project).as_posix(),
+                "hypothesis_sequence": record.sequence,
+            }
+        return result
+
     def session_ledger(
         self, session_id: str, limit: int | None = 80
     ) -> list[dict[str, Any]]:
@@ -277,6 +392,10 @@ class HypothesisLibrary:
             "blocker_fingerprint": record.blocker_fingerprint,
             "candidate_time_s": record.candidate_time_s,
             "description": record.description[:300],
+            "next_action": record.next_action,
+            "measurement_status": record.work.get("measurement_status"),
+            "last_failed_target": record.work.get("last_failed_target"),
+            "diagnostic": compact_diagnostic_outcome(record.diagnostics),
             "summary": record.summary or compact_attempt_summary(
                 record.direction, record.description
             ),
@@ -310,5 +429,26 @@ class HypothesisLibrary:
 
     @staticmethod
     def _validate_id(hypothesis_id: str) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", hypothesis_id):
+        if hypothesis_id in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", hypothesis_id):
             raise ValueError(f"Unsafe hypothesis ID: {hypothesis_id!r}")
+
+
+def compact_diagnostic_step(step: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "check_id": step["check_id"],
+        "label": step["label"][:100],
+        "status": step["status"],
+        "failures": [redact_sensitive_text(detail)[:180] for detail in step["failures"][:2]],
+        "stdout_tail": step.get("stdout_tail", "")[-220:],
+        "stderr_tail": step.get("stderr_tail", "")[-220:],
+        "execution_log": step.get("execution_log"),
+    }
+
+
+def compact_diagnostic_outcome(experiments: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not experiments:
+        return None
+    experiment = experiments[-1]
+    steps = [step for step in experiment["steps"] if step["status"] != "skipped"]
+    step = steps[-1] if steps else experiment["probe"]
+    return compact_diagnostic_step(step)

@@ -10,11 +10,14 @@ from __future__ import annotations
 import fnmatch
 import difflib
 import hashlib
+import io
+from itertools import islice
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -22,7 +25,7 @@ from dataclasses import dataclass
 
 
 _MAX_READ_CHARS = 40_000
-_MAX_SEARCH_CHARS = 4_000
+_MAX_SEARCH_CHARS = 12_000
 _MAX_SEARCH_LINE_CHARS = 320
 
 
@@ -314,37 +317,38 @@ class SourceManager:
                 "Next action: use list_files for this path."
             )
 
-        try:
-            content = resolved.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return (
-                f"Error: [binary_file] Cannot read {path} as text (binary file?). "
-                "Next action: choose a text source file."
-            )
-
-        lines = content.splitlines(keepends=True)
-
         if start_line is not None or end_line is not None:
             offset = (start_line or 1) - 1
             if end_line is not None:
                 limit = max(0, end_line - offset)
 
-        if offset or limit is not None:
-            if offset >= len(lines) and lines:
-                return f"(offset {offset} beyond end of file; {len(lines)} lines total)"
-            end = offset + limit if limit is not None else len(lines)
-            selected = lines[offset:end]
-            # Prefix with line numbers for clarity
-            numbered = []
-            for i, line in enumerate(selected, start=offset + 1):
-                numbered.append(f"{i}: {line.rstrip()}")
-            rendered = "\n".join(numbered)
-            if len(rendered) > _MAX_READ_CHARS:
-                return (
-                    rendered[:_MAX_READ_CHARS]
-                    + "\n... (truncated; narrow offset/limit or use search)"
-                )
-            return rendered
+        try:
+            with resolved.open("rb") as raw:
+                bom = raw.read(2)
+                raw.seek(0)
+                encoding = "utf-16" if bom in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+                with io.TextIOWrapper(raw, encoding=encoding) as stream:
+                    if offset or limit is not None:
+                        skipped = sum(1 for _ in islice(stream, min(offset, sys.maxsize)))
+                        numbered = []
+                        chars = 0
+                        stop = None if limit is None else min(limit, sys.maxsize)
+                        for i, line in enumerate(islice(stream, stop), start=offset + 1):
+                            text = line.removesuffix("\n")
+                            row = f"{i}: {text}"
+                            chars += len(row) + bool(numbered)
+                            numbered.append(row)
+                            if chars > _MAX_READ_CHARS:
+                                return "\n".join(numbered)[:_MAX_READ_CHARS] + "\n... (truncated; narrow offset/limit or use search)"
+                        if not numbered and skipped and limit != 0:
+                            return f"(offset {offset} beyond end of file; {skipped} lines total)"
+                        return "\n".join(numbered)
+                    content = stream.read(_MAX_READ_CHARS + 1)
+        except UnicodeDecodeError:
+            return (
+                f"Error: [binary_file] Cannot read {path} as text (binary file?). "
+                "Next action: choose a text source file."
+            )
 
         if len(content) > _MAX_READ_CHARS:
             return (
@@ -704,6 +708,8 @@ class SourceManager:
         if not resolved.exists():
             return f"Error: File not found: {path}"
 
+        search = search.replace("\r\n", "\n")
+        replace = replace.replace("\r\n", "\n")
         if search == replace:
             return "Error: search and replace are identical — no change would be made. Review the file content and provide the actual text you want to change."
 
@@ -714,10 +720,6 @@ class SourceManager:
 
         # Track the file
         rel_path = str(resolved.relative_to(self._project_dir)).replace("\\", "/")
-
-        # Back up on first edit within a branch
-        if self._in_branch and rel_path not in self._branch_originals:
-            self._branch_originals[rel_path] = content
 
         # Find and replace
         if search not in content:
@@ -738,6 +740,8 @@ class SourceManager:
                 "in the search text to identify the correct location."
             )
 
+        if self._in_branch and rel_path not in self._branch_originals:
+            self._branch_originals[rel_path] = content
         self._tracked_files.add(rel_path)
         self._remember_original(rel_path, content)
         new_content = content.replace(search, replace, 1)
@@ -814,6 +818,28 @@ class SourceManager:
         self._branch_edits = []
         self._branch_suspended = False
         self._clear_transaction_journal()
+
+    def branch_modified_files(self) -> list[str]:
+        """Return sorted relative paths of uncommitted files in the active branch."""
+        if not self._in_branch:
+            return []
+        return sorted(self._branch_originals.keys())
+
+    def revert_branch_changes(self) -> list[str]:
+        """Restore uncommitted branch edits to the last accepted checkpoint while staying in-branch."""
+        if not self._in_branch:
+            raise RuntimeError("No active branch to revert")
+        if self._branch_suspended:
+            raise RuntimeError("Cannot revert while the active branch is suspended")
+        reverted = sorted(self._branch_originals.keys())
+        if reverted:
+            self._restore_branch_files(self._branch_originals)
+            self._discovery_generation += 1
+        self._branch_originals = {}
+        self._branch_edits = []
+        self._journal_entries = {}
+        self._write_transaction_journal()
+        return reverted
 
     def commit_branch(self) -> None:
         """Keep branch changes while discarding rollback bookkeeping."""

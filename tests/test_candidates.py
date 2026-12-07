@@ -331,6 +331,9 @@ class CandidateToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("[missing_argument]", missing)
             self.assertIn("'file_pattern'", missing)
             self.assertIn("[unfiltered_search]", broad)
+            (root / "single.txt").write_text("target", encoding="utf-8")
+            result = await executor.execute(ToolCall("single", "search", {"pattern": "target", "path": "single.txt"}))
+            self.assertIn("single.txt:1:", result)
 
     async def test_large_read_directs_model_to_targeted_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from eleos.core.candidates import CandidateArtifact
-from eleos.core.conversation import ToolCall
+from eleos.core.conversation import Conversation, ToolCall
 from eleos.core.diagnostics import DiagnosticToolbox
 from eleos.core.hypotheses import HypothesisLibrary, compact_attempt_summary, direction_scope
 from eleos.core.session_artifacts import (
@@ -25,7 +25,6 @@ from eleos.core.session_artifacts import (
     redact_sensitive_text,
 )
 from eleos.core.source_manager import SourceManager
-from eleos.projects.models import CommandSpec, DiscoveryReport, ExecutionPlan
 from eleos.projects.runtime import ProjectRuntime
 from eleos.shell.runner import RunConfig, RunResult, Runner
 from eleos.verifier.checker import Checker
@@ -33,6 +32,36 @@ from eleos.verifier.checker import Checker
 
 _INLINE_DIAGNOSTIC_CHARS = 2_000
 _INLINE_DIAGNOSTIC_HEAD_CHARS = 200
+
+_DIAGNOSTIC_STEP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {
+            "type": "object",
+            "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "cwd": {"type": "string", "description": "Project-relative directory"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "stdin": {"type": "string"},
+                "timeout_s": {"type": "number"},
+                "label": {"type": "string"},
+            },
+            "required": ["argv"],
+            "additionalProperties": False,
+        },
+        "assertions": {
+            "type": "object",
+            "properties": {
+                key: {"type": "array", "items": {"type": "string"}}
+                for key in ("stdout_contains", "stderr_contains", "stdout_regex", "stderr_regex")
+            },
+            "additionalProperties": False,
+        },
+        "fresh_output_paths": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["command"],
+    "additionalProperties": False,
+}
 
 
 def _bounded_diagnostic(value: str, limit: int) -> str:
@@ -131,7 +160,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "search",
             "description": (
                 "Search any accessible project-relative or absolute path recursively, "
-                "like rg. A selective file_pattern is required so repository-wide "
+                "like rg. A selective file_pattern is required for directories so repository-wide "
                 "searches do not scan every generated or binary-adjacent file. Literal search "
                 "is the safe default; set regex=true only for a valid regular expression. "
                 "Returns matching lines as 'file:line_num: content'."
@@ -150,7 +179,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "file_pattern": {
                         "type": "string",
                         "description": (
-                            "Required selective file-name glob, for example '*.cpp', "
+                            "Selective file-name glob for directory searches, for example '*.cpp', "
                             "'*.log', or 'CMakeLists.txt'. Unfiltered globs such as '*' "
                             "are rejected; issue separate searches for different file types."
                         ),
@@ -160,7 +189,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "description": "Treat pattern as regex (default: false)",
                     },
                 },
-                "required": ["pattern", "file_pattern"],
+                "required": ["pattern"],
             },
         },
     },
@@ -169,9 +198,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "edit_file",
             "description": (
-                "Replace exact text in a file. The 'search' text must match the file "
-                "content precisely (including whitespace and indentation). "
-                "Use read_file first if unsure of exact content."
+                "Replace exact text in a file. Pass either (search, replace) for one "
+                "replacement or edits=[{search, replace}, ...] to apply multiple "
+                "non-overlapping replacements atomically in one call. Every search "
+                "string must match the file content precisely (including whitespace "
+                "and indentation). Use read_file first if unsure of exact content."
             ),
             "parameters": {
                 "type": "object",
@@ -182,14 +213,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "search": {
                         "type": "string",
-                        "description": "Exact text to find in the file",
+                        "description": "Exact text to find in the file (single-edit mode)",
                     },
                     "replace": {
                         "type": "string",
-                        "description": "Text to replace it with",
+                        "description": "Text to replace it with (single-edit mode)",
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of {search, replace} edits applied atomically to path",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "search": {"type": "string"},
+                                "replace": {"type": "string"},
+                            },
+                            "required": ["search", "replace"],
+                        },
                     },
                 },
-                "required": ["path", "search", "replace"],
+                "required": ["path"],
             },
         },
     },
@@ -211,6 +254,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "revert_edits",
+            "description": (
+                "Safely roll back all uncommitted Eleos edit_file/create_file changes back to "
+                "the last mechanically accepted checkpoint without touching unrelated or "
+                "pre-existing repository files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
             },
         },
     },
@@ -276,7 +335,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "one tool's capabilities; action=run executes the named tool with an "
                 "argv tail and no implicit shell. Set observe_target=true only when "
                 "the diagnostic process must already be running while one exact "
-                "session target sample executes. Diagnostic results are evidence only; "
+                "session target sample executes. action=experiment runs a checked probe "
+                "and starts ordered steps only while the current checks pass. "
+                "For experiments, top-level cwd and timeout_s default each command; "
+                "individual commands can override them. Put output checks on the probe or step. "
+                "Diagnostic results are evidence only; "
                 "only run_target can accept a candidate. Direct generated dumps/traces "
                 "to the diagnostic directory returned by action=list so the session "
                 "manifest can track them."
@@ -286,8 +349,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "inspect", "run"],
+                        "enum": ["list", "inspect", "run", "experiment"],
                     },
+                    "probe": _DIAGNOSTIC_STEP_SCHEMA,
+                    "steps": {"type": "array", "items": _DIAGNOSTIC_STEP_SCHEMA},
                     "tool": {
                         "type": "string",
                         "description": (
@@ -347,7 +412,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "run_target",
             "description": (
-                "Execute the init-confirmed performance measurement plan. The timed "
+                "Verify the current source candidate with the init-confirmed measurement "
+                "plan. In an optimization session this promotes a diagnostic branch's "
+                "current edits to a candidate for formal verification. The timed "
                 "region, optional numeric metric probe, and untimed output probe are "
                 "declared by that plan. Phase-labelled command output is returned as a "
                 "bounded execution preview and persisted at full_output.execution. "
@@ -418,6 +485,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "maximum": 50,
                         "description": "Maximum records to return (default: 10)",
                     },
+                    "include_other_sessions": {
+                        "type": "boolean",
+                        "description": (
+                            "Include records from earlier sessions (default: false; "
+                            "searches the current session only unless true)"
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -429,17 +503,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "inspect_hypothesis",
             "description": (
                 "Inspect one hypothesis-library record by ID, including its full direction, "
-                "status, timing, and outcome evidence."
+                "status, timing, and outcome evidence. Use view=edits to list archived "
+                "file/edit indices, then edit_index for the exact historical edit (including "
+                "rolled-back instrumentation). Follow next_offset for large edits."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "hypothesis_id": {
                         "type": "string",
-                        "description": "ID returned by search_hypotheses",
+                        "description": "Full ID or current-session sequence as a string, e.g. '#94'",
                     },
+                    "view": {"type": "string", "enum": ["details", "edits"]},
+                    "edit_index": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset in an archived edit"},
                 },
                 "required": ["hypothesis_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_tool_result",
+            "description": (
+                "Search this branch's previous tool arguments and observed result previews by "
+                "literal substring. Open a match by result_index. Follow next_offset to page "
+                "search results or historical text. Historical observations may predate edits."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "result_index": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": False,
             },
         },
     },
@@ -495,10 +594,15 @@ STRATEGIZE_TOOLS = {
 BRANCH_TOOLS = {
     "read_file", "list_files", "search", "edit_file", "create_file",
     "run_shell", "run_target", "profile_target", "run_diagnostic",
+    "inspect_hypothesis", "search_hypotheses", "recall_tool_result",
 }
 CONSOLIDATE_TOOLS = {
     "read_file", "list_files", "search", "edit_file", "create_file",
     "run_shell", "run_target", "profile_target", "inspect_candidate", "apply_candidate",
+}
+FLEXIBLE_TOOLS = {
+    "read_file", "list_files", "search", "edit_file", "create_file", "revert_edits",
+    "run_shell", "run_target", "profile_target", "run_diagnostic", "recall_tool_result",
 }
 
 
@@ -511,6 +615,8 @@ def get_tools_for_state(state: str) -> list[dict[str, Any]]:
         allowed = BRANCH_TOOLS
     elif state == "consolidate":
         allowed = CONSOLIDATE_TOOLS
+    elif state == "flexible":
+        allowed = FLEXIBLE_TOOLS
     else:
         allowed = set()
 
@@ -519,8 +625,8 @@ def get_tools_for_state(state: str) -> list[dict[str, Any]]:
 
 _REQUIRED_TOOL_ARGS: dict[str, tuple[str, ...]] = {
     "read_file": ("path",),
-    "search": ("pattern", "file_pattern"),
-    "edit_file": ("path", "search", "replace"),
+    "search": ("pattern",),
+    "edit_file": ("path",),
     "create_file": ("path", "content"),
     "inspect_hypothesis": ("hypothesis_id",),
     "inspect_candidate": ("candidate_id",),
@@ -549,7 +655,27 @@ def _tool_error(
     )
 
 
-def _validate_tool_args(name: str, args: Any) -> str | None:
+_DESTRUCTIVE_SHELL_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bgit\b[^\r\n;|&]*\breset\b[^\r\n;|&]*--hard\b", "git reset --hard"),
+    (r"\bgit\b[^\r\n;|&]*\bcheckout\b[^\r\n;|&]*\s--\s", "git checkout --"),
+    (r"\bgit\b[^\r\n;|&]*\brestore\b(?![^\r\n;|&]*--staged\b)", "git restore"),
+    (r"\bgit\b[^\r\n;|&]*\bclean\b[^\r\n;|&]*-[a-zA-Z]*[fx]", "git clean"),
+    (r"\bgit\b[^\r\n;|&]*\bstash\b[^\r\n;|&]*\b(?:drop|clear)\b", "git stash drop/clear"),
+    (r"\brm\b[^\r\n;|&]*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:/|\.(?:/|\s|$)|\.git\b)", "rm -rf on root or repo"),
+    (r"\bremove-item\b[^\r\n;|&]*-recurse[^\r\n;|&]*-force[^\r\n;|&]*(?:\.git\b|\s\.(?:\s|$|\\|/))", "Remove-Item -Recurse -Force on repo"),
+)
+
+
+def _destructive_shell_reason(command: str) -> str | None:
+    """Block irreversible repository/history wiping commands in run_shell."""
+    import re
+    for pattern, label in _DESTRUCTIVE_SHELL_PATTERNS:
+        if re.search(pattern, command, flags=re.IGNORECASE):
+            return label
+    return None
+
+
+def _validate_tool_args(name: str, args: Any, *, project_dir: Path | None = None) -> str | None:
     if not isinstance(args, dict):
         return _tool_error(
             "invalid_arguments",
@@ -558,6 +684,9 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
         )
     for key in _REQUIRED_TOOL_ARGS.get(name, ()):
         if key not in args:
+            if name == "search" and "query" in args:
+                return _tool_error("missing_argument", "Source search requires pattern.",
+                                   "use search_hypotheses(query=...) for earlier attempts, or search(pattern=...) for source")
             return _tool_error(
                 "missing_argument",
                 f"{name} requires argument '{key}'.",
@@ -590,12 +719,14 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
             "search.path must be a string.",
             "resend search with a string path",
         )
-    if name == "search" and isinstance(args.get("file_pattern"), str):
-        file_pattern = args["file_pattern"].strip()
-        if not file_pattern or file_pattern in {"*", "**", "*.*", "**/*"}:
+    if name == "search":
+        file_pattern = args.get("file_pattern", "").strip()
+        if file_pattern in {"", "*", "**", "*.*", "**/*"} and not (
+            project_dir is not None and args.get("path") and (project_dir / Path(args["path"]).expanduser()).is_file()
+        ):
             return _tool_error(
-                "unfiltered_search",
-                "search.file_pattern must select a meaningful file type or name.",
+                "unfiltered_search" if "file_pattern" in args else "missing_argument",
+                "Directory search requires a selective 'file_pattern'.",
                 "resend search with a selective glob such as '*.cpp' or '*.log'",
             )
     if name == "search" and "regex" in args and not isinstance(args["regex"], bool):
@@ -612,7 +743,7 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
             "list_files.recursive must be a boolean.",
             "resend list_files with recursive=true or recursive=false",
         )
-    for key in ("offset", "limit", "start_line", "end_line", "repeat", "top_n"):
+    for key in ("offset", "limit", "start_line", "end_line", "repeat", "top_n", "edit_index"):
         if key in args and (
             isinstance(args[key], bool) or not isinstance(args[key], int)
         ):
@@ -631,8 +762,8 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
     if "offset" in args and args["offset"] < 0:
         return _tool_error(
             "invalid_argument_value",
-            "read_file.offset must be at least 0.",
-            "resend read_file with a non-negative offset",
+            f"{name}.offset must be at least 0.",
+            f"resend {name} with a non-negative offset",
         )
     if name == "read_file" and (
         ("offset" in args or "limit" in args)
@@ -643,13 +774,56 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
             "read_file cannot mix offset/limit with legacy start_line/end_line.",
             "resend read_file using only offset and limit",
         )
-    if name == "edit_file" and args["search"] == args["replace"]:
-        return _tool_error(
-            "no_op_edit",
-            "search and replace are identical; this edit would make no change.",
-            "read_file again and provide a genuinely different replacement",
-            retryable=False,
-        )
+    if name == "edit_file":
+        has_batch = "edits" in args
+        has_single = "search" in args or "replace" in args
+        if has_batch and has_single:
+            return _tool_error(
+                "conflicting_arguments",
+                "edit_file cannot mix 'edits' with 'search'/'replace'.",
+                "resend edit_file with either 'edits' or ('search', 'replace')",
+            )
+        if has_batch:
+            edits = args["edits"]
+            if not isinstance(edits, list) or not edits:
+                return _tool_error(
+                    "invalid_argument_value",
+                    "edit_file.edits must be a non-empty array of {search, replace} objects.",
+                    "resend edit_file with a non-empty edits array",
+                )
+            for idx, item in enumerate(edits):
+                if (
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("search"), str)
+                    or not isinstance(item.get("replace"), str)
+                ):
+                    return _tool_error(
+                        "invalid_argument_type",
+                        f"edit_file.edits[{idx}] must have string 'search' and 'replace' fields.",
+                        "resend edit_file with valid {search, replace} objects",
+                    )
+                if item["search"] == item["replace"]:
+                    return _tool_error(
+                        "no_op_edit",
+                        f"edit_file.edits[{idx}] has identical search and replace.",
+                        "provide a genuinely different replacement for every edit",
+                        retryable=False,
+                    )
+        else:
+            for key in ("search", "replace"):
+                if key not in args:
+                    return _tool_error(
+                        "missing_argument",
+                        f"edit_file requires '{key}' (or an 'edits' array).",
+                        f"resend edit_file with '{key}' or an 'edits' array",
+                    )
+            if args["search"] == args["replace"]:
+                return _tool_error(
+                    "no_op_edit",
+                    "search and replace are identical; this edit would make no change.",
+                    "read_file again and provide a genuinely different replacement",
+                    retryable=False,
+                )
     if name == "run_shell":
         if not args["command"].strip():
             return _tool_error(
@@ -687,12 +861,25 @@ def _validate_tool_args(name: str, args: Any) -> str | None:
             )
     if name == "run_diagnostic":
         action = args["action"]
-        if action not in {"list", "inspect", "run"}:
+        if action not in {"list", "inspect", "run", "experiment"}:
             return _tool_error(
                 "invalid_argument_value",
-                "run_diagnostic.action must be list, inspect, or run.",
+                "run_diagnostic.action must be list, inspect, run, or experiment.",
                 "resend run_diagnostic with a supported action",
             )
+        if action == "experiment":
+            unknown = sorted(set(args) - {"action", "probe", "steps", "cwd", "timeout_s"})
+            if unknown or "probe" not in args:
+                reason = f"unexpected experiment fields: {', '.join(unknown)}" if unknown else "missing probe"
+                return _tool_error("invalid_arguments", reason,
+                    'use probe={"command":{"argv":[...]}, "assertions":{"stdout_contains":[...]}} '
+                    "or probe.fresh_output_paths; put dependent commands in steps")
+            if "timeout_s" in args and (
+                isinstance(args["timeout_s"], bool) or not isinstance(args["timeout_s"], (int, float))
+                or not 1 <= args["timeout_s"] <= 7200
+            ):
+                return _tool_error("invalid_arguments", "experiment timeout_s must be 1 to 7200 seconds",
+                                   "set a per-command default or omit timeout_s")
         if action in {"inspect", "run"} and not args.get("tool"):
             return _tool_error(
                 "missing_argument",
@@ -768,8 +955,14 @@ class ToolExecutor:
         self._last_run_valid: bool | None = None
         self._last_run_result: RunResult | None = None
         self._measurement_repeat = 1
-        self._run_sequence = 0
-        self._shell_sequence = 0
+        self._run_sequence = (
+            session_artifacts.last_command_log_sequence("runs", "run")
+            if session_artifacts else 0
+        )
+        self._shell_sequence = (
+            session_artifacts.last_command_log_sequence("shell", "shell")
+            if session_artifacts else 0
+        )
         self._candidates: dict[str, CandidateArtifact] = {}
         self._diagnostic_toolbox: DiagnosticToolbox | None = None
         self._shell_runner = Runner()
@@ -842,16 +1035,23 @@ class ToolExecutor:
         if register is not None:
             register(path)
 
-    async def execute(self, tool_call: ToolCall) -> str:
+    async def execute(self, tool_call: ToolCall, *, conversation: Conversation | None = None) -> str:
         """Execute a tool call and return the result as a string."""
         name = tool_call.name
         args = tool_call.arguments
 
-        validation_error = _validate_tool_args(name, args)
+        validation_error = _validate_tool_args(name, args, project_dir=self._sm.project_dir)
         if validation_error:
             return validation_error
 
         try:
+            if name == "recall_tool_result":
+                if conversation is None:
+                    return _tool_error("no_branch_history", "No active branch history.", "inspect a completed hypothesis")
+                if args.keys() - {"query", "result_index", "offset"}:
+                    return _tool_error("invalid_arguments", "Unknown recall argument.", "use query, result_index or offset")
+                return conversation.recall_tool_result(**args)
+
             if name == "read_file":
                 return self._cached_discovery(
                     name,
@@ -884,7 +1084,7 @@ class ToolExecutor:
                         pattern=args["pattern"],
                         path=args.get("path"),
                         regex=args.get("regex", False),
-                        file_pattern=args["file_pattern"],
+                        file_pattern=args.get("file_pattern"),
                     ),
                 )
 
@@ -896,10 +1096,17 @@ class ToolExecutor:
                         "continue with current-session evidence",
                         retryable=False,
                     )
+                include_other = bool(args.get("include_other_sessions", False))
+                current_session = (
+                    self._session_artifacts.session_id
+                    if self._session_artifacts is not None and not include_other
+                    else None
+                )
                 records = self._hypothesis_library.search(
                     query=args.get("query", ""),
                     status=args.get("status"),
                     limit=args.get("limit", 10),
+                    session_id=current_session,
                 )
                 summaries = [{
                     "hypothesis_id": record.hypothesis_id,
@@ -925,18 +1132,48 @@ class ToolExecutor:
                         "continue with current-session evidence",
                         retryable=False,
                     )
-                record = self._hypothesis_library.get(args["hypothesis_id"])
+                hypothesis_id = args["hypothesis_id"]
+                sequence = hypothesis_id.removeprefix("#")
+                if sequence.isascii() and sequence.isdigit() and self._session_artifacts is not None:
+                    hypothesis_id = f"{self._session_artifacts.session_id}-h{int(sequence):04d}"
+                record = self._hypothesis_library.get(hypothesis_id)
                 if record is None:
                     return _tool_error(
                         "unknown_hypothesis",
                         f"Unknown hypothesis ID '{args['hypothesis_id']}'.",
                         "use search_hypotheses to find a valid ID",
                     )
+                view = args.get("view", "details")
+                if view == "edits":
+                    if args.get("offset", 0) and "edit_index" not in args:
+                        return _tool_error("invalid_arguments", "offset requires edit_index", "select one listed edit")
+                    return json.dumps(self._hypothesis_library.archived_edits(
+                        record, args.get("edit_index"), args.get("offset", 0),
+                    ), ensure_ascii=False)
+                if view != "details" or "edit_index" in args or "offset" in args:
+                    return _tool_error("invalid_arguments", "unexpected hypothesis view or pagination",
+                                       "use view=edits to inspect archived edits")
                 details = record.as_dict()
                 details["measurements"] = self._hypothesis_library.measurements(record)
-                return json.dumps(details, indent=2, ensure_ascii=False)
+                details["artifacts"] = self._hypothesis_library.artifacts(record)
+                return json.dumps(details, separators=(",", ":"), ensure_ascii=False)
 
             elif name == "edit_file":
+                if "edits" in args:
+                    batch = [
+                        {
+                            "path": args["path"],
+                            "search": item["search"],
+                            "replace": item["replace"],
+                        }
+                        for item in args["edits"]
+                    ]
+                    errors = self._sm.apply_edits(batch)
+                    if not errors:
+                        self._track_dynamic_input(args["path"])
+                        self._invalidate_verification()
+                        return "OK"
+                    return "Error: " + " | ".join(errors)
                 result = self._sm.apply_edit(
                     path=args["path"],
                     search=args["search"],
@@ -956,6 +1193,19 @@ class ToolExecutor:
                     self._track_dynamic_input(args["path"])
                     self._invalidate_verification()
                 return result
+
+            elif name == "revert_edits":
+                reverted = self._sm.revert_branch_changes()
+                self._invalidate_verification()
+                return json.dumps({
+                    "status": "clean",
+                    "reverted_files": reverted,
+                    "message": (
+                        f"Reverted {len(reverted)} uncommitted file(s) to the last accepted checkpoint."
+                        if reverted
+                        else "No uncommitted edits to revert; working tree is already at the last accepted checkpoint."
+                    ),
+                }, ensure_ascii=False)
 
             elif name == "inspect_candidate":
                 candidate = self._candidates.get(args["candidate_id"])
@@ -1002,6 +1252,14 @@ class ToolExecutor:
                     self._invalidate_discovery_cache()
 
             elif name == "run_shell":
+                blocked = _destructive_shell_reason(args["command"])
+                if blocked:
+                    return _tool_error(
+                        "destructive_shell_blocked",
+                        f"Blocked irreversible shell command ({blocked}).",
+                        "use revert_edits() to undo uncommitted Eleos edits safely without touching unrelated repository state",
+                        retryable=False,
+                    )
                 try:
                     return await self._run_shell(
                         command=args["command"],
@@ -1022,6 +1280,23 @@ class ToolExecutor:
                 if action == "inspect":
                     return diagnostics.inspect(args["tool"])
                 try:
+                    if action == "experiment":
+                        if not self._sm.branch_active:
+                            return _tool_error(
+                                "branch_required",
+                                "Checked experiments run inside an active branch.",
+                                "propose the experiment in the strategy direction",
+                            )
+                        try:
+                            return await diagnostics.run_experiment(
+                                args["probe"], args.get("steps", []),
+                                cwd=args.get("cwd", "."), timeout_s=args.get("timeout_s", 300.0),
+                            )
+                        except ValueError as error:
+                            return _tool_error(
+                                "invalid_diagnostic_experiment", str(error),
+                                "correct the experiment command or assertion",
+                            )
                     return await diagnostics.run(
                         tool=args["tool"],
                         args=args.get("args", []),
@@ -1271,6 +1546,7 @@ class ToolExecutor:
             and not result.timed_out
         )
         output["verification_passed"] = self._last_run_valid
+        output["timed_out"] = result.timed_out
         observation.update({
             "stdout_matches_baseline": stdout_matches,
             "outputs_consistent": result.outputs_consistent,

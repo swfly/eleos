@@ -873,7 +873,7 @@ class SetupAssistant:
 
     def _execute_tool(self, name: str, args: dict) -> str:
         """Execute a setup tool call synchronously (read-only tools only)."""
-        validation_error = _validate_tool_args(name, args)
+        validation_error = _validate_tool_args(name, args, project_dir=self.project_dir)
         if validation_error:
             return validation_error
         try:
@@ -896,7 +896,7 @@ class SetupAssistant:
                     pattern=args["pattern"],
                     path=args.get("path"),
                     regex=args.get("regex", False),
-                    file_pattern=args["file_pattern"],
+                    file_pattern=args.get("file_pattern"),
                 )
             elif name in {"submit_session_contract", "submit_session_detector"}:
                 if self._pending_detector is not None:

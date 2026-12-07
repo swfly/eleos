@@ -209,7 +209,7 @@ def _regex_tuple(value: object, field: str) -> tuple[str, ...]:
     return patterns
 
 
-def _result_assertions(value: object, field: str) -> ResultAssertions:
+def parse_result_assertions(value: object, field: str) -> ResultAssertions:
     if value is None:
         return ResultAssertions()
     if not isinstance(value, dict):
@@ -223,7 +223,7 @@ def _result_assertions(value: object, field: str) -> ResultAssertions:
     )
 
 
-def _observable_path(root: Path, value: object, field: str) -> str:
+def parse_observable_path(root: Path, value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty literal path")
     if any(character in value for character in "*?[]"):
@@ -434,7 +434,7 @@ class SessionContract:
                 "measurement.output_command may not declare stdin when "
                 "output_command_input routes the current timed result"
             )
-        completion_assertions = _result_assertions(
+        completion_assertions = parse_result_assertions(
             raw_measurement.get("completion_assertions"),
             "measurement.completion_assertions",
         )
@@ -442,7 +442,7 @@ class SessionContract:
         if not isinstance(raw_fresh_output_paths, list):
             raise ValueError("measurement.fresh_output_paths must be a list")
         fresh_output_paths = tuple(dict.fromkeys(
-            _observable_path(root, item, f"measurement.fresh_output_paths[{index}]")
+            parse_observable_path(root, item, f"measurement.fresh_output_paths[{index}]")
             for index, item in enumerate(raw_fresh_output_paths)
         ))
         if goal is SessionGoal.REPAIR and not (

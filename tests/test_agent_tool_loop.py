@@ -21,7 +21,7 @@ from eleos.llm.client import (
     ProviderUnavailableError,
 )
 from eleos.messages import AgentState, OptimizationState
-from eleos.projects import OptimizationMode, SessionGoal
+from eleos.projects import CommandSpec, ExecutionPlan, MeasurementPlan, OptimizationMode, SessionGoal
 from eleos.shell.runner import RunResult
 
 
@@ -230,6 +230,71 @@ async def _noop(*_args, **_kwargs):
 
 
 class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
+    def _strategy_agent(self, directory: str) -> Agent:
+        command = CommandSpec(argv=("app",))
+        return Agent(target="app", project_dir=Path(directory), execution_plan=ExecutionPlan(
+            target="app", run=command, measurement_plan=MeasurementPlan(timed_commands=(command,)),
+        ))
+
+    async def test_strategy_hands_inline_blocker_to_candidate_without_another_request(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            agent = self._strategy_agent(directory)
+            direction = "Kind: optimize | compare indexed lookup against the current scan"
+            note = "This session exposes neither `edit_file` nor `run_target()`."
+            agent._executor.execute = AsyncMock()
+            agent._complete_with_progress = AsyncMock(side_effect=[
+                CompletionResult(content="BLOCKED: still investigating", tool_calls=[
+                    {"id": "early", "name": "run_target", "arguments": {}},
+                ]),
+                CompletionResult(content=f"DIRECTIONS:\n\n1. {direction}. **BLOCKED:** {note}"),
+            ])
+            selected = await agent._strategize()
+            self.assertEqual(selected, direction + ".")
+            self.assertEqual(agent._complete_with_progress.await_count, 2)
+            agent._executor.execute.assert_not_awaited()
+            last_request = agent._complete_with_progress.await_args.kwargs["messages"]
+            self.assertIn("tool_unavailable_in_phase", last_request[-1]["content"])
+            self.assertIsNone(agent._blocked_reason)
+
+    async def test_strategy_corrects_internal_blocker_and_accepts_external_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            agent = self._strategy_agent(directory)
+            agent._complete_with_progress = AsyncMock(side_effect=[
+                CompletionResult(content="BLOCKED: run_target is not available in this phase."),
+                CompletionResult(content="BLOCKED:\nreason: Required fixture is missing\nneeded: restore fixture"),
+            ])
+            self.assertIsNone(await agent._strategize())
+            self.assertEqual(agent._complete_with_progress.await_count, 2)
+            self.assertIn("execution branch", agent._complete_with_progress.await_args.kwargs["messages"][-1]["content"])
+            self.assertEqual(agent._blocked_reason, "Required fixture is missing | Needed: restore fixture")
+            self.assertEqual(
+                agent._strategy_result("```text\nUNREACHABLE:\nreason: Fixed work already exceeds the target\n```"),
+                ("UNREACHABLE", "Fixed work already exceeds the target"),
+            )
+
+    async def test_cited_probe_is_locatable_at_branch_entry_without_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            agent = self._strategy_agent(directory)
+            ref, sequence = agent._register_hypothesis("Instrument and verify one readback sample")
+            agent._finish_hypothesis(ref, BranchResult(
+                direction="Instrument and verify one readback sample", success=False,
+                description="Smoke run passed. Paired workload still unmeasured.", outcome="diagnosed",
+            ))
+            agent._artifacts.append_jsonl("branch-provenance.jsonl", {
+                "hypothesis_sequence": sequence, "outcome": "diagnosed",
+                "edits": [{"path": "app", "search": "a", "replace": "b"},
+                          {"path": "readback", "create": "source from the previous build"}],
+            })
+            agent._complete_with_progress = AsyncMock(return_value=CompletionResult(
+                content=f"DIRECTIONS:\n1. Reuse #{sequence}'s readback to measure the paired workload",
+            ))
+            await agent._strategize()
+            handoff = agent._trunk.messages[-1].content
+            self.assertIn("Paired workload still unmeasured.", handoff)
+            self.assertIn("edit_index=1 created readback", handoff)
+            self.assertNotIn("source from the previous build", handoff)
+            self.assertEqual(agent._complete_with_progress.await_count, 1)
+
     def test_repeated_blocker_is_detected_but_explicit_changed_condition_is_allowed(self) -> None:
         agent = object.__new__(Agent)
         agent._artifacts = SimpleNamespace(session_id="session")
@@ -295,7 +360,6 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
         agent._blocked_reason = None
         agent._update_state = _noop
         agent._log = _noop
-        agent._observe_lifecycle = _noop
         agent._log_transcript = lambda *_args, **_kwargs: None
         agent._gap_description = lambda: "10% remaining"
         agent._format_profile_json = lambda: "(none)"
@@ -317,7 +381,7 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(direction)
         self.assertIn("#1 [falsified]: semantic summary 1", supplied_prompt)
         self.assertIn("#21 [falsified]: semantic summary 21", supplied_prompt)
-        self.assertIn('"older_records_omitted": 5', supplied_prompt)
+        self.assertNotIn("detailed outcome 1", supplied_prompt)
 
     async def test_branch_blocker_returns_to_strategy_for_global_decision(
         self,
@@ -1238,3 +1302,72 @@ class AgentToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(agent._llm.requests), 3)
         messages = agent._llm.requests[2]["messages"]
         self.assertIn("omitted the required LESSONS", messages[-1]["content"])
+
+    async def test_branch_guides_in_place_refinement_on_verified_regression_and_fast_submit_on_win(self) -> None:
+        class _RefineAfterRegressionLLM:
+            def __init__(self) -> None:
+                self.requests: list[dict] = []
+
+            async def complete(self, **kwargs):
+                self.requests.append(kwargs)
+                step = len(self.requests)
+                if step == 1:
+                    return CompletionResult(
+                        content=None,
+                        tool_calls=[{"id": "rt-1", "name": "run_target", "arguments": {}}],
+                    )
+                if step == 2:
+                    return CompletionResult(
+                        content=None,
+                        tool_calls=[
+                            {"id": "ed-1", "name": "edit_file", "arguments": {"path": "hot.cpp", "search": "a", "replace": "b"}},
+                            {"id": "rt-2", "name": "run_target", "arguments": {}},
+                        ],
+                    )
+                return CompletionResult(content="RESULT:\nstatus: verified\ndescription: refined in place")
+
+        class _RefineExecutor:
+            def __init__(self) -> None:
+                self._run_target_called = False
+                self._last_run_valid = None
+                self._last_run_result = None
+                self.run_count = 0
+
+            async def execute(self, tool_call, **_kwargs):
+                if tool_call.name == "run_target":
+                    self.run_count += 1
+                    self._run_target_called = True
+                    self._last_run_valid = True
+                    wall = 80.0 if self.run_count == 1 else 40.0
+                    self._last_run_result = RunResult(stdout="ok", stderr="", exit_code=0, wall_time_s=wall)
+                    return f'{{"verification_passed": true, "wall_time_s": {wall}}}'
+                return "OK"
+
+        agent = object.__new__(Agent)
+        agent._optimization_mode = OptimizationMode.RUNTIME
+        agent._session_goal = SessionGoal.OPTIMIZE
+        agent._llm_request_sequence = 0
+        agent._state = OptimizationState(baseline_time_s=60.0, best_time_s=60.0)
+        agent._config = SimpleNamespace(model="test", temperature=0.0)
+        agent._llm = _RefineAfterRegressionLLM()
+        agent._executor = _RefineExecutor()
+        agent._events = _Events()
+        agent._update_state = _noop
+        agent._log = _noop
+        agent._log_tool_call = _noop
+        agent._log_transcript = lambda *_args, **_kwargs: None
+        agent._promote_candidate_direction = lambda: None
+
+        response = await Agent._tool_loop(agent, Conversation(), "branch")
+
+        self.assertIn("status: verified", response or "")
+        after_regression = "\n".join(
+            m["content"] for m in agent._llm.requests[1]["messages"] if m["role"] == "user"
+        )
+        self.assertIn("did NOT improve", after_regression)
+        self.assertIn("Do NOT throw away your working edits", after_regression)
+        after_win = "\n".join(
+            m["content"] for m in agent._llm.requests[2]["messages"] if m["role"] == "user"
+        )
+        self.assertIn("improved the metric", after_win)
+        self.assertIn("status: verified", after_win)

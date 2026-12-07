@@ -83,13 +83,16 @@ then a candidate that exits successfully while preserving stable output and pass
 declared validation. Repair completion assertions qualify the nonzero baseline's failure
 stage only; a successful candidate may remove those failure symptoms and is judged by
 its zero exit, current-sample output/artifacts, exact baseline output, and validation.
-LLM request and hypothesis counts are audit sequences, not execution budgets. Init and
-Agent work continue while material evidence can still be obtained, and stop only on a
-verified objective, user cancellation, or a concrete unavailable external condition.
+LLM request and hypothesis counts are audit sequences. Optimization completes after
+the planned directions have evidence-backed conclusions. User cancellation, an unavailable
+external prerequisite, or a mechanically verified repair can also end a session.
 When causal evidence is insufficient, strategy may select a diagnostic direction
 instead of forcing a candidate edit. Read-only diagnostics or transactionally rolled
 back instrumentation produce durable decision evidence but are never eligible for
-candidate acceptance. Repeated equivalent mechanical failures without a new
+candidate acceptance. When diagnosis identifies a source change for an A/B, the
+Agent can implement and verify it in the same transaction. Calling `run_target`
+submits the edits to the ordinary candidate acceptance process.
+Repeated equivalent mechanical failures without a new
 discriminator close that implementation path rather than creating another retry script.
 A branch blocked by a missing tool or authority ends only that direction and returns its
 evidence to strategy. The session ends as blocked only when strategy determines that no
@@ -102,16 +105,50 @@ rejects build commands that exit successfully only because artifacts were alread
 current. Fresh reference/candidate failures retain their exact benchmark variant,
 phase, exit status, timeout, and diagnostic tail for the next strategy request.
 
+After preflight the Worker reads representative source ranges and records a shared
+architecture overview with file and symbol references, module responsibilities, and data
+flow in `code-map.json`. Each direction describes a suspected mechanism and an observable
+prediction. Method sessions test variants against a named control and decision criterion.
+The Worker investigates the first open direction in plan order. Closing a direction
+requires evidence from at least one of its own completed experiments. A completed measurement
+can inform several directions through links that explain its implication for each.
+Each experiment uses the existing transactional verification and consolidation gates.
+Strategy and branches inherit the architecture map. A changed file marks its entries
+for review. Large maps can be consulted by path without loading their entire contents.
+
+The Web exploration tree shows current and archived directions, method sessions, controls,
+experiment outcomes and closure evidence. Methods have no fixed experiment count.
+The optimizer continues past its performance target until each planned direction has
+a conclusion or a documented external blocker. Unresolved directions retain their
+inconclusive status and outstanding variants. A verified repair ends the repair run.
+Within an experiment, recurring tool observations trigger a warning and then a return
+to planning if the repetition persists. Two successive stalled experiments on the same
+baseline retire that method. If two successive methods stall this way, the direction
+is recorded as inconclusive and the next direction starts.
+Checkpoints preserve the selected direction, open methods and experiment history.
+Experiments predating the tree remain available for inspection and citation.
+
 At phase boundaries, Eleos keeps the LLM's working context small without discarding the
 evidence needed for the next action. The selected branch receives a bounded, deduplicated
-set of exact discovery results from strategy. That evidence survives rejected branches
+set of exact discovery results from strategy. Strategy can select earlier results by
+their displayed evidence IDs when they matter to the chosen branch. The Markdown
+conversation shows prompt changes, tool previews and token usage, with line numbers
+into the complete JSONL transcript. Selected evidence survives rejected branches
 and session resume while the source tree is unchanged; a committed candidate invalidates
-old source observations. After every completed direction, the separate Observer LLM
-receives only that direction and its mechanical result in a fresh conversation and
-produces a short semantic summary. Every later strategy request receives the complete
+old source observations. The harness derives a short summary from each completed
+direction and its recorded outcome. Every later strategy request receives the complete
 summary index, including the earliest attempts. Detailed recent outcomes remain bounded
 in the live prompt, while the complete tool stream and hypothesis history stay archived
 and searchable.
+
+Within a branch the Worker can attach a brief finding and next check to its next
+tool calls. The next provider request starts at that handoff and keeps the contract,
+selected direction, user constraints and results of the new calls. Long branches
+also roll over roughly 60,000 characters of recent interaction history. Earlier
+observations remain available through `recall_tool_result`. The live handoff shows
+current verification state and pointers to earlier evidence. A direction citing
+an earlier hypothesis as `#N` also receives its recorded outcome and archived
+edit locations. Cumulative provider usage is reported separately.
 
 For opaque failures, the Agent receives a compact inventory of diagnostic executables
 discovered on the current platform. `run_diagnostic` can inspect that inventory, run a
@@ -119,6 +156,17 @@ tool with an explicit argv, or keep an observer running around one exact target 
 Diagnostic output and dumps/traces written to the reported session diagnostic directory
 are archived as evidence but never affect candidate acceptance; only `run_target` can
 verify a change.
+
+In a branch, `run_diagnostic(action="experiment")` takes a short `probe` and an
+optional ordered `steps` array. Each entry declares a `command` and may declare
+`assertions` over its stdout or stderr and `fresh_output_paths`. The probe requires
+at least one such check. Eleos checks the current run before starting dependent steps
+and records failures, skipped steps, and log paths in the hypothesis history.
+`inspect_hypothesis` returns archive paths and reports missing logs. Use
+`inspect_hypothesis(hypothesis_id="#94", view="edits")` to list a prior direction's
+archived edits, then pass an `edit_index` to retrieve its recorded source text. The session
+report records Worker requests, provider token usage, command time, skipped work, and
+candidate measurement outcomes by hypothesis.
 
 During branch and consolidation work the Agent also has `run_shell`, a full host shell
 with arbitrary accessible working directories, structured environment overrides, stdin,
@@ -424,18 +472,15 @@ exception: it immediately rejects the current direction, cancels its pending mod
 execution, rolls back its transactional edits, and moves on; `/reject reason` records
 the reason with the rejected hypothesis.
 
-A separate read-only Observer explains strategy results and branch/consolidation
-transitions in its own TUI conversation pane. Enter a question in the Observer input,
-or use `/ask <question>` from the Agent input, to ask about recorded session events.
+A separate read-only Observer answers questions about recorded session events on demand.
+Enter a question in the Observer input or use `/ask <question>` from the TUI Agent input.
 Every non-empty Observer query calls the Observer LLM. Each request receives the complete
 direction-summary index, a few recent Observer turns, bounded recent session evidence,
 and focused older evidence when lexical retrieval finds it. Retrieval only controls the
 context supplied to the model; there is no local relevance gate, including when no session
 events have been recorded yet. Observer has no project tools and never enters the Agent
-input mailbox or controls Worker decisions. Its isolated
-per-direction summaries are the sole deliberate input from Observer calls to Worker:
-they form the complete strategy-memory index without sharing either model's conversation
-history. Select a different model with `--observer-model`; otherwise it uses `--model`.
+input mailbox or controls Worker decisions. Select a different model with
+`--observer-model` or use the default `--model`.
 
 After preflight, Eleos locks a timeout cap for candidate trials. The automatic cap is
 `max(300 seconds, 3 x baseline timed wall time)` and never raises a lower timeout already
@@ -554,10 +599,12 @@ samples, cache statistics, and the final report.
 
 After preflight, Eleos atomically checkpoints the accepted contract, locked benchmark
 policy, exact correctness baseline, compacted Agent trunk, and mechanical progress only
-at transaction-free strategy boundaries. Provider transport failures retry three calls
-per automatic burst with capped exponential backoff. If the burst still fails, Agent
-work pauses in place; `/continue` retries without changing the prompt, while queued
-ordinary input is applied to the retry request. A stopped process can resume any
+at transaction-free strategy boundaries. When a connection drops or the provider is
+temporarily unavailable, Init and the Agent automatically retry the current model request
+until it succeeds or you stop the work. The delay starts at one second and doubles up to
+30 seconds. Completed tools and measurements keep their results. Observer queries
+default to three attempts.
+A stopped process can resume any
 resumable archive by ID; `latest` is only a convenience alias over the same archive
 index:
 
@@ -580,13 +627,17 @@ LLM responses are consumed as streams and committed to the cache and transcript 
 after a complete response. Provider controls are `ELEOS_LLM_TIMEOUT_S` (initial-response
 and between-chunk inactivity timeout, default 180 seconds),
 `ELEOS_LLM_TOTAL_TIMEOUT_S` (hard limit for one complete stream, default 1800 seconds),
-`ELEOS_LLM_RECONNECT_ATTEMPTS` (calls per automatic burst, default 3), and
+`ELEOS_LLM_RECONNECT_ATTEMPTS` (optional positive attempt limit for all roles), and
 `ELEOS_LLM_RECONNECT_INITIAL_S` / `ELEOS_LLM_RECONNECT_MAX_S` (backoff bounds).
+With an explicit attempt limit, the live workflow pauses when the limit is reached.
+Use `/continue` to retry the same request or send new context for the retry.
 
 ## Useful options
 
 ```text
 --headless                    run without Textual
+--flexible                    use the streamlined single-loop engineering mode with
+                              mechanical checkpoints, revert_edits, and trailing ledger
 --model MODEL                 Worker model routed through LiteLLM
 --observer-model MODEL        read-only Observer model (defaults to Worker model)
 --reasoning-effort EFFORT     Worker reasoning effort passed to the provider

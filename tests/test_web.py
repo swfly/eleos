@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from unittest.mock import AsyncMock, patch
 
@@ -15,10 +17,13 @@ import pytest
 
 from eleos.engine.setup import SetupProgress, SetupState
 from eleos.engine.session import EngineConfig
+from eleos.core.agent import Agent
+from eleos.llm.client import CompletionResult
 from eleos.messages import AgentState
 from eleos.web import Handler, WebJob, _jsonable
 from eleos.web_inputs import available_models, load_baseline_kit, pick_native_folder
-from eleos.projects import PlanOverrides
+from eleos.projects import CommandSpec, ExecutionPlan, MeasurementPlan, OptimizationMode, PlanOverrides, SessionContract
+from eleos.shell.runner import RunResult
 
 
 @contextmanager
@@ -301,6 +306,51 @@ def test_web_session_start_serializes_plan_overrides_in_init_transcript(tmp_path
     assert '.eleos/measurements/sample' in content
 
 
+@pytest.mark.parametrize(("effort", "observer"), [("high", None), (None, "observer-only")])
+def test_web_resume_uses_selected_model_on_first_request_and_next_checkpoint(tmp_path, effort, observer):
+    async def scenario():
+        command = CommandSpec((sys.executable, "-c", "raise AssertionError('unexpected workload')"))
+        plan = ExecutionPlan(target="fixture", run=command, measurement_plan=MeasurementPlan((command,)))
+        contract = SessionContract(plan=plan, mode=OptimizationMode.RUNTIME, objective="2x speedup")
+        original = Agent(
+            target="fixture", project_dir=tmp_path, session_contract=contract,
+            model="openai/sol", reasoning_effort="medium", observer_model=observer, benchmark_runs=1,
+            initial_baseline=RunResult(stdout="stable", stderr="", exit_code=0, wall_time_s=2),
+        )
+        await original.run(pause_after_baseline=True)
+        job = WebJob(tmp_path)
+        with patch.object(job, "_thread_main"):
+            ok, _ = job.start({
+                "resume": original.session_id, "model": "openai/astra", "reasoning_effort": effort,
+            })
+            assert ok
+            job.thread.join()
+        job.shutdown = asyncio.Event()
+
+        async def run_resumed_engine():
+            await job.engine.run()
+            job.shutdown.set()
+
+        answer = CompletionResult(content="BLOCKED: Required external fixture is unavailable.")
+        with patch.object(job, "_start_engine_task", run_resumed_engine), patch.object(
+            Agent, "_complete_with_progress", new_callable=AsyncMock, return_value=answer,
+        ) as provider:
+            await job._initialize()
+        provider.assert_awaited_once()
+        assert provider.await_args.kwargs["model"] == "openai/astra"
+        assert provider.await_args.kwargs["reasoning_effort"] == effort
+        assert job.session_id == original.session_id
+        checkpoint = job.artifacts.read_checkpoint()
+        assert checkpoint["config"]["model"] == "openai/astra"
+        assert checkpoint["config"]["observer_model"] == (observer or "openai/astra")
+        assert checkpoint["config"]["reasoning_effort"] == effort
+        assert checkpoint["agent"]["state"]["best_time_s"] == 2
+        manifest, = job.artifacts.list_sessions(tmp_path)
+        assert manifest["metadata"]["model"] == "openai/astra"
+        assert manifest["resume_history"][-1]["reasoning_effort"] == effort
+    asyncio.run(scenario())
+
+
 def test_artifact_endpoint_serves_init_transcript(tmp_path):
     job = WebJob(tmp_path)
     with patch.object(job, '_thread_main'):
@@ -311,6 +361,29 @@ def test_artifact_endpoint_serves_init_transcript(tmp_path):
         with response:
             assert response.status == 200
             assert 'init diagnostic' in response.read().decode('utf-8')
+
+
+def test_exploration_endpoint_loads_selected_archive_and_preserves_legacy_experiments(tmp_path):
+    from eleos.core.hypotheses import HypothesisLibrary, HypothesisRecord
+    from eleos.core.session_artifacts import SessionArtifacts
+    from eleos.core.exploration import Exploration
+    root = tmp_path / "archive-project"
+    archive = SessionArtifacts(root, {})
+    HypothesisLibrary(root).save(HypothesisRecord(
+        hypothesis_id=archive.session_id + "-h0001", session_id=archive.session_id,
+        sequence=1, target="input", optimization_mode="runtime", objective="measure",
+        direction="Previous observation", status="diagnosed", description="observation survived",
+    ))
+    path = "/api/exploration?" + urlencode({"project_dir": str(root), "session_id": archive.session_id})
+    with server(Handler, job=WebJob(tmp_path)) as base:
+        archive.write_json("checkpoint.json", {"agent":{"hypothesis_sequence":1}})
+        with urlopen(base + path, timeout=3) as res:
+            data = json.load(res)
+        assert data["tree"] is None and data["legacy"][0]["outcome"] == "observation survived"
+        tree = Exploration(legacy_through=1)
+        archive.write_json("checkpoint.json", {"agent":{"exploration":tree.snapshot()}})
+        with urlopen(base + path, timeout=3) as res:
+            assert json.load(res)["tree"]["legacy_through"] == 1
 
 
 def test_native_folder_picker_uses_windows_dialog_without_touching_selected_path(monkeypatch):

@@ -37,6 +37,32 @@ def _record() -> HypothesisRecord:
 
 
 class HypothesisLibraryTests(unittest.TestCase):
+    def test_archive_log_references_and_legacy_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            library = HypothesisLibrary(root)
+            record = _record()
+            record_path = library.save(record)
+            payload = record.as_dict()
+            for field in ("diagnostics", "next_action", "work"):
+                del payload[field]
+            payload["schema_version"] = 4
+            record_path.write_text(json.dumps(payload), encoding="utf-8")
+            legacy = library.get(record.hypothesis_id)
+            self.assertEqual(legacy.diagnostics, [])
+            self.assertEqual(legacy.work, {})
+            self.assertEqual(library.artifacts(legacy)["archive"]["status"], "missing")
+
+            archive = root / ".eleos" / "sessions" / record.session_id
+            archive.mkdir(parents=True)
+            log = archive / "present.log"
+            log.write_text("actual runtime evidence", encoding="utf-8")
+            paths = [file.relative_to(root).as_posix() for file in (log, archive / "missing.log")]
+            record = replace(legacy, work={"execution_logs": paths})
+            logs = library.artifacts(record)["logs"]
+            self.assertEqual([item["status"] for item in logs], ["available", "missing"])
+            self.assertEqual(SourceManager(root).read_file(logs[0]["path"]), "actual runtime evidence")
+
     def test_blocker_identity_ignores_volatile_numbers(self) -> None:
         first = "CSV producer missing after probe exit 1"
         second = "CSV producer missing after probe exit 2"
@@ -213,6 +239,55 @@ class HypothesisToolTests(unittest.IsolatedAsyncioTestCase):
             detail = json.loads(inspect_result)
             self.assertEqual(detail["status"], "falsified")
             self.assertEqual(detail["direction"], _record().direction)
+
+    async def test_numbered_lookup_and_read_only_archived_edit_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            from eleos.core.session_artifacts import SessionArtifacts
+            archive = SessionArtifacts(root, {})
+            library = HypothesisLibrary(root)
+            library.save(replace(_record(), session_id=archive.session_id,
+                                 hypothesis_id=archive.session_id + "-h0001"))
+            archive.append_jsonl("branch-provenance.jsonl", {
+                "hypothesis_sequence": 1, "outcome": "diagnosed",
+                "edits": [{"path": "probe", "create": "a" * 2000 + "marker"}],
+            })
+            executor = ToolExecutor(SourceManager(root), SimpleNamespace(), Checker(), library, archive)
+            args = {"hypothesis_id": "#1", "view": "edits"}
+            async def inspect(**extra):
+                return json.loads(await executor.execute(ToolCall("history", "inspect_hypothesis", {**args, **extra})))
+            self.assertEqual((await inspect())["file_edit_indices"], {"probe": [0]})
+            self.assertEqual((await inspect(edit_index=0))["next_offset"], 2000)
+            self.assertEqual((await inspect(edit_index=0, offset=2000))["edit"]["create"], "marker")
+            self.assertFalse((root / "probe").exists())
+
+    async def test_search_hypotheses_defaults_to_current_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            from eleos.core.session_artifacts import SessionArtifacts
+            archive = SessionArtifacts(root, {})
+            library = HypothesisLibrary(root)
+            library.save(replace(
+                _record(),
+                session_id="older-session",
+                hypothesis_id="older-session-h0001",
+                direction="old workload legacy idea",
+            ))
+            library.save(replace(
+                _record(),
+                session_id=archive.session_id,
+                hypothesis_id=archive.session_id + "-h0001",
+                direction="current session idea",
+            ))
+            executor = ToolExecutor(SourceManager(root), SimpleNamespace(), Checker(), library, archive)
+            default_hits = json.loads(await executor.execute(ToolCall(
+                id="cur", name="search_hypotheses", arguments={"query": "idea"},
+            )))
+            self.assertEqual([h["session_id"] for h in default_hits], [archive.session_id])
+            all_hits = json.loads(await executor.execute(ToolCall(
+                id="all", name="search_hypotheses", arguments={"query": "idea", "include_other_sessions": True},
+            )))
+            self.assertEqual({h["session_id"] for h in all_hits}, {"older-session", archive.session_id})
 
 
 if __name__ == "__main__":

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import json
 import os
 import platform
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,19 @@ from eleos.core.session_artifacts import (
     SessionArtifacts,
     credential_like_env_values,
     redact_sensitive_text,
+    redact_sensitive_value,
+)
+from eleos.projects.command_benchmark import (
+    changed_output_entries,
+    result_assertion_failures,
+    snapshot_output_paths,
+)
+from eleos.projects.models import CommandSpec, ResultAssertions
+from eleos.projects.runtime import command_run_config
+from eleos.projects.session_detector import (
+    parse_command_spec,
+    parse_observable_path,
+    parse_result_assertions,
 )
 from eleos.shell.runner import RunConfig, RunResult, Runner
 
@@ -26,6 +40,67 @@ _MAX_TIMEOUT_S = 7_200.0
 _MAX_STDIN_CHARS = 1_000_000
 _MAX_ARGV_ITEMS = 256
 _MAX_ARG_CHARS = 131_072
+
+
+@dataclass(frozen=True)
+class DiagnosticStep:
+    command: CommandSpec
+    assertions: ResultAssertions
+    fresh_output_paths: tuple[str, ...]
+
+    @classmethod
+    def parse(
+        cls, root: Path, value: object, field: str, *, cwd: str = ".", timeout_s: float = 300.0,
+    ) -> DiagnosticStep:
+        if not isinstance(value, dict) or set(value) - {
+            "command", "assertions", "fresh_output_paths",
+        }:
+            raise ValueError(f"{field} must contain a command and optional output checks")
+        paths = value.get("fresh_output_paths", [])
+        if not isinstance(paths, list):
+            raise ValueError(f"{field}.fresh_output_paths must be an array")
+        raw = value.get("command")
+        if not isinstance(raw, dict):
+            raise ValueError(f"{field}.command must contain argv")
+        command = {"cwd": cwd, "timeout_s": timeout_s, **raw}
+        directory = command["cwd"]
+        if isinstance(directory, str) and Path(directory).is_absolute():
+            try:
+                command["cwd"] = Path(directory).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError as error:
+                raise ValueError(f"{field}.command.cwd must stay inside the project") from error
+        return cls(
+            parse_command_spec(root, command, f"{field}.command"),
+            parse_result_assertions(value.get("assertions"), f"{field}.assertions"),
+            tuple(parse_observable_path(root, path, field) for path in paths),
+        )
+
+    @property
+    def check_id(self) -> str:
+        command = self.command.as_dict()
+        command.pop("label")
+        identity = {
+            "command": command,
+            "assertions": self.assertions.as_dict(),
+            "fresh_output_paths": self.fresh_output_paths,
+        }
+        data = json.dumps(redact_sensitive_value(identity), sort_keys=True)
+        return hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class DiagnosticStepResult:
+    check_id: str
+    label: str
+    status: str
+    failures: tuple[str, ...] = ()
+    exit_code: int | None = None
+    timed_out: bool = False
+    wall_time_s: float = 0.0
+    execution_log: str | None = None
+    stderr_tail: str = ""
+    stdout_tail: str = ""
+    generated_artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -254,7 +329,10 @@ class DiagnosticToolbox:
         self._runtime = runtime
         self._artifacts = session_artifacts
         self._runner = runner or Runner()
-        self._sequence = 0
+        self._sequence = (
+            session_artifacts.last_command_log_sequence("diagnostics", "diagnostic")
+            if session_artifacts is not None else 0
+        )
         self._inventory = discover_diagnostic_tools()
 
     @property
@@ -393,7 +471,7 @@ class DiagnosticToolbox:
         else:
             result = await self._runner.run(config)
         generated = self._changed_diagnostic_files(before)
-        return self._format_result(
+        payload = self._format_result(
             tool=tool,
             executable=executable,
             args=args,
@@ -403,6 +481,97 @@ class DiagnosticToolbox:
             generated=generated,
             observer_stopped_after_target=observer_stopped_after_target,
             sensitive_values=credential_like_env_values(env or {}),
+        )
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    async def run_experiment(
+        self, probe: object, steps: object, *, cwd: str = ".", timeout_s: float = 300.0,
+    ) -> str:
+        """Validate all commands and their shared defaults before running the probe."""
+        if not isinstance(steps, list):
+            raise ValueError("steps must be an array")
+        precheck = DiagnosticStep.parse(self._project_dir, probe, "probe", cwd=cwd, timeout_s=timeout_s)
+        if not precheck.assertions.active and not precheck.fresh_output_paths:
+            raise ValueError("probe requires a runtime output assertion or a fresh output path")
+        planned = [
+            precheck,
+            *(DiagnosticStep.parse(self._project_dir, value, f"steps[{index}]", cwd=cwd, timeout_s=timeout_s)
+              for index, value in enumerate(steps)),
+        ]
+        results: list[DiagnosticStepResult] = []
+        failed = False
+        for step in planned:
+            if failed:
+                label = redact_sensitive_text(
+                    step.command.label, credential_like_env_values(dict(step.command.env)),
+                )
+                result = DiagnosticStepResult(step.check_id, label, "skipped")
+            else:
+                result = await self._run_experiment_step(step)
+                failed = result.status == "failed"
+            results.append(result)
+        return json.dumps(redact_sensitive_value({
+            "diagnostic_only": True,
+            "acceptance_evidence": False,
+            "probe": asdict(results[0]),
+            "steps": [asdict(result) for result in results[1:]],
+        }), ensure_ascii=False)
+
+    async def _run_experiment_step(self, step: DiagnosticStep) -> DiagnosticStepResult:
+        command = step.command
+        sensitive = credential_like_env_values(dict(command.env))
+        try:
+            before = await asyncio.to_thread(
+                snapshot_output_paths, self._project_dir, step.fresh_output_paths,
+            )
+        except OSError as error:
+            return DiagnosticStepResult(
+                step.check_id, redact_sensitive_text(command.label, sensitive), "failed",
+                (redact_sensitive_text(f"snapshot before command failed: {error}", sensitive),),
+            )
+        config = command_run_config(self._project_dir, command)
+        before_artifacts = self._snapshot_diagnostic_dir()
+        result = await self._runner.run(config)
+        failures: list[str] = []
+        if result.timed_out:
+            failures.append("command timed out")
+        elif result.exit_code != 0:
+            failures.append(f"command exited with code {result.exit_code}")
+        else:
+            failures.extend(result_assertion_failures(step.assertions, result))
+            if step.fresh_output_paths:
+                try:
+                    after = await asyncio.to_thread(
+                        snapshot_output_paths, self._project_dir, step.fresh_output_paths,
+                    )
+                    if not changed_output_entries(before, after):
+                        failures.append("no declared output file was created or changed")
+                except OSError as error:
+                    failures.append(f"snapshot after command failed: {error}")
+
+        payload = self._format_result(
+            tool=command.label,
+            executable=command.argv[0],
+            args=list(command.argv[1:]),
+            cwd=Path(config.cwd),
+            result=result,
+            subject=None,
+            generated=self._changed_diagnostic_files(before_artifacts),
+            observer_stopped_after_target=False,
+            sensitive_values=sensitive,
+        )
+        return DiagnosticStepResult(
+            check_id=step.check_id,
+            label=redact_sensitive_text(command.label, sensitive),
+            status="failed" if failures else "passed",
+            failures=tuple(redact_sensitive_text(item, sensitive)[:500] for item in failures),
+            exit_code=result.exit_code,
+            timed_out=result.timed_out,
+            wall_time_s=payload["wall_time_s"],
+            execution_log=payload.get("full_output", {}).get("execution"),
+            stderr_tail=redact_sensitive_text(result.stderr, sensitive)[-800:],
+            stdout_tail=redact_sensitive_text(result.stdout, sensitive)[-1_200:],
+            generated_artifacts=tuple(payload["generated_artifacts"]),
         )
 
     def _resolve_tool(self, tool: str) -> str | None:
@@ -566,7 +735,7 @@ class DiagnosticToolbox:
         generated: list[Path],
         observer_stopped_after_target: bool,
         sensitive_values: tuple[str, ...],
-    ) -> str:
+    ) -> dict[str, Any]:
         self._sequence += 1
         stdout = redact_sensitive_text(result.stdout, sensitive_values)
         stderr = redact_sensitive_text(result.stderr, sensitive_values)
@@ -636,4 +805,4 @@ class DiagnosticToolbox:
                 "wall_time_s": round(subject.wall_time_s, 6),
                 "diagnostic_only": True,
             }
-        return json.dumps(payload, indent=2, ensure_ascii=False)
+        return payload

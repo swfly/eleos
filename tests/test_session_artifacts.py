@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,17 +18,30 @@ from eleos.projects import CommandSpec, ExecutionPlan, MeasurementPlan
 
 
 class SessionArtifactsTests(unittest.TestCase):
-    def test_windows_invalid_pid_wrapper_is_treated_as_stopped(self) -> None:
-        winerror = OSError("invalid process identifier")
-        winerror.winerror = 87
-        wrapped = SystemError("os.kill failed")
-        wrapped.__cause__ = winerror
+    @unittest.skipUnless(os.name == "nt", "Windows process liveness regression")
+    def test_listing_sessions_preserves_running_windows_process(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE,
+        ) as process:
+            root = Path(directory)
+            artifacts = SessionArtifacts(root, {})
+            artifacts.write_json("checkpoint.json", {"session_id": artifacts.session_id})
+            with patch("eleos.core.session_artifacts.os.getpid", return_value=process.pid):
+                artifacts.mark_running()
 
-        with patch("eleos.core.session_artifacts.os.kill", side_effect=wrapped):
-            self.assertFalse(SessionArtifacts._pid_is_alive(253052))
+            with patch("eleos.core.session_artifacts.os.kill") as signal_process:
+                listed = SessionArtifacts.list_sessions(root)[0]
+                signal_process.assert_not_called()
+            self.assertTrue(listed["active"])
+            self.assertFalse(listed["resumable"])
+            self.assertIsNone(process.poll())
 
-        with patch("eleos.core.session_artifacts.os.kill", side_effect=winerror):
-            self.assertFalse(SessionArtifacts._pid_is_alive(253052))
+            process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0)
+            listed = SessionArtifacts.list_sessions(root)[0]
+            self.assertFalse(listed["active"])
+            self.assertTrue(listed["resumable"])
 
     def test_archive_can_be_listed_and_reopened_by_stable_id(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -202,6 +216,31 @@ class SessionArtifactsTests(unittest.TestCase):
             self.assertEqual(rendered.count("REPORT_MARKER"), 1)
             self.assertIn("Supporting artifacts", rendered)
             self.assertIn("Prompt sent to LLM", rendered)
+
+    def test_markdown_shows_input_changes_and_points_to_full_tool_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = TranscriptRecorder(SessionArtifacts(Path(directory), {}))
+            contract = {"role": "system", "content": "unique contract text"}
+            old = {"role": "user", "content": "superseded direction"}
+            retained = {"role": "user", "content": "retained evidence text"}
+            recorder.record("llm_request", {"messages": [contract, old, retained]})
+            recorder.record("llm_response", {
+                "content": "inspect a file", "usage": {"prompt_tokens": 123, "cached_prompt_tokens": 93},
+            })
+            recorder.record("tool_interaction", {"name": "read_file", "result": "x" * 10_000 + "error tail"})
+            recorder.record("llm_request", {"messages": [
+                contract, retained, {"role": "user", "content": "new direction"},
+            ]})
+            rendered = recorder.write_markdown().read_text(encoding="utf-8")
+            self.assertEqual(rendered.count("unique contract text"), 1)
+            self.assertEqual(rendered.count("retained evidence text"), 1)
+            self.assertIn("new direction", rendered)
+            self.assertIn("added 1 · removed 1", rendered)
+            self.assertIn("cached 93", rendered)
+            self.assertIn("line 3", rendered)
+            self.assertIn("error tail", rendered)
+            self.assertNotIn("x" * 500, rendered)
+            self.assertIn("x" * 10_000, recorder.path.read_text(encoding="utf-8"))
 
     def test_legacy_pass_events_render_as_requests(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

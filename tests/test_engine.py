@@ -17,7 +17,7 @@ from eleos.engine.events import EventBus, EventKind
 from eleos.engine.session import EngineConfig, EngineSession, PreflightEvidence
 from eleos.engine.setup import SetupAssistant, SetupState
 from eleos.llm import CachedLLMClient
-from eleos.llm.client import CompletionResult, ProviderUnavailableError
+from eleos.llm.client import CompletionResult, ProviderUnavailableError, is_transient_provider_error
 from eleos.messages import AgentState
 from eleos.projects import (
     CommandSpec,
@@ -669,6 +669,13 @@ class ProjectInventoryTests(unittest.TestCase):
 
 
 class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
+    def test_rate_limit_is_retryable_until_provider_reports_exhausted_quota(self) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        self.assertTrue(is_transient_provider_error(RateLimitError("too many requests")))
+        self.assertFalse(is_transient_provider_error(RateLimitError("insufficient_quota")))
+
     async def test_disabled_cache_always_calls_provider_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             response = SimpleNamespace(
@@ -1021,6 +1028,7 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
             reconnects = []
             persisted_timeouts = []
             with patch.dict(os.environ, {
+                "ELEOS_LLM_RECONNECT_ATTEMPTS": "3",
                 "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
                 "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
             }):
@@ -1047,12 +1055,19 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                 )],
                 usage=None,
             )
-            provider = AsyncMock(side_effect=[ConnectionError("reset"), response])
+            async def interrupted_stream():
+                delta = SimpleNamespace(content="partial response", tool_calls=None)
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+                raise ConnectionError("connection reset")
+
+            interrupted = [interrupted_stream() for _ in range(4)]
+            provider = AsyncMock(side_effect=[*interrupted, response])
             reconnects = []
             with patch.dict(os.environ, {
                 "ELEOS_LLM_RECONNECT_INITIAL_S": "0.001",
-                "ELEOS_LLM_RECONNECT_MAX_S": "0.001",
+                "ELEOS_LLM_RECONNECT_MAX_S": "0.004",
             }):
+                os.environ.pop("ELEOS_LLM_RECONNECT_ATTEMPTS", None)
                 client = CachedLLMClient(
                     Path(directory), reconnect_callback=reconnects.append
                 )
@@ -1061,8 +1076,25 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                     model="test", messages=[{"role": "user", "content": "x"}]
                 )
             self.assertEqual(result.content, "reconnected")
-            self.assertEqual(provider.await_count, 2)
-            self.assertEqual(len(reconnects), 1)
+            self.assertEqual(provider.await_args_list, [provider.await_args] * 5)
+            self.assertEqual([r.delay_s for r in reconnects], [0.001, 0.002, 0.004, 0.004])
+
+    async def test_stop_during_provider_backoff_cancels_request(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            reconnecting = asyncio.Event()
+            client = CachedLLMClient(
+                Path(directory), reconnect_callback=lambda _: reconnecting.set()
+            )
+            provider = AsyncMock(side_effect=ConnectionError("offline"))
+            with patch("eleos.llm.client._provider_completion", provider):
+                request = asyncio.create_task(client.complete(
+                    model="test", messages=[{"role": "user", "content": "x"}]
+                ))
+                await asyncio.wait_for(reconnecting.wait(), timeout=2)
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+            provider.assert_awaited_once()
 
     async def test_transient_retry_burst_stops_with_resumable_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1227,6 +1259,161 @@ class LLMCacheTests(unittest.IsolatedAsyncioTestCase):
                 for path in (Path(directory) / ".eleos" / "cache").rglob("*.json")
             )
             self.assertNotIn("must-not-be-persisted", cache_text)
+
+    async def test_openai_prompt_cache_uses_stable_explicit_breakpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=None))],
+                usage=None,
+            )
+            provider = AsyncMock(return_value=response)
+            client = CachedLLMClient(Path(directory))
+            messages = [
+                {
+                    "role": "system",
+                    "content": "stable agent instructions",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"role": "user", "content": "first dynamic context"},
+            ]
+            followup_messages = [
+                messages[0],
+                {"role": "user", "content": "different dynamic context"},
+            ]
+            with patch("eleos.llm.client._provider_completion", provider):
+                await client.complete(model="openai/gpt-6.2-sol", messages=messages)
+                await client.complete(
+                    model="openai/gpt-6.2-sol", messages=followup_messages
+                )
+
+            first_request = provider.await_args_list[0].kwargs
+            second_request = provider.await_args_list[1].kwargs
+            expected_prefix = [{
+                "type": "text",
+                "text": "stable agent instructions",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            }]
+            self.assertEqual(first_request["messages"][0]["content"], expected_prefix)
+            self.assertEqual(
+                first_request["prompt_cache_options"], {"mode": "implicit"}
+            )
+            self.assertEqual(
+                first_request["prompt_cache_key"], second_request["prompt_cache_key"]
+            )
+            self.assertEqual(
+                messages[0]["cache_control"], {"type": "ephemeral"}
+            )
+
+    async def test_non_openai_route_keeps_provider_neutral_cache_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=None))],
+                usage=None,
+            )
+            provider = AsyncMock(return_value=response)
+            client = CachedLLMClient(Path(directory))
+            messages = [{
+                "role": "system",
+                "content": "stable instructions",
+                "cache_control": {"type": "ephemeral"},
+            }]
+            with patch("eleos.llm.client._provider_completion", provider):
+                await client.complete(model="anthropic/claude", messages=messages)
+
+            self.assertEqual(provider.await_args.kwargs["messages"], messages)
+            self.assertNotIn("prompt_cache_key", provider.await_args.kwargs)
+            self.assertNotIn("prompt_cache_options", provider.await_args.kwargs)
+
+    async def test_openai_route_retries_once_without_unsupported_breakpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            class UnsupportedBreakpointError(Exception):
+                status_code = 400
+
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=None))],
+                usage=None,
+            )
+            provider = AsyncMock(side_effect=[
+                UnsupportedBreakpointError(
+                    "该模型不支持 prompt_cache_breakpoint 参数"
+                ),
+                response,
+                response,
+            ])
+            client = CachedLLMClient(Path(directory))
+            messages = [{
+                "role": "system",
+                "content": "stable agent instructions",
+                "cache_control": {"type": "ephemeral"},
+            }, {"role": "user", "content": "first dynamic context"}]
+
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(
+                    model="openai/gpt-6.2-sol", messages=messages
+                )
+                await client.complete(
+                    model="openai/gpt-6.2-sol",
+                    messages=[messages[0], {
+                        "role": "user", "content": "second dynamic context"
+                    }],
+                )
+
+            self.assertEqual(result.content, "done")
+            self.assertEqual(provider.await_count, 3)
+            first_request, fallback_request, later_request = (
+                call.kwargs for call in provider.await_args_list
+            )
+            self.assertIn(
+                "prompt_cache_breakpoint",
+                str(first_request["messages"][0]["content"]),
+            )
+            self.assertEqual(
+                fallback_request["messages"][0]["content"],
+                "stable agent instructions",
+            )
+            self.assertNotIn("prompt_cache_options", fallback_request)
+            self.assertTrue(fallback_request["prompt_cache_key"])
+            self.assertNotIn(
+                "prompt_cache_breakpoint",
+                str(later_request["messages"][0]["content"]),
+            )
+            self.assertNotIn("prompt_cache_options", later_request)
+
+    async def test_openai_route_falls_back_on_generic_bad_request_breakpoint_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            class GenericBadRequestError(Exception):
+                status_code = 400
+
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+                usage=None,
+            )
+            provider = AsyncMock(side_effect=[
+                GenericBadRequestError("OpenAIException - Upstream request failed"),
+                response,
+            ])
+            client = CachedLLMClient(Path(directory))
+            messages = [{
+                "role": "system",
+                "content": "stable agent instructions",
+                "cache_control": {"type": "ephemeral"},
+            }, {"role": "user", "content": "first dynamic context"}]
+
+            with patch("eleos.llm.client._provider_completion", provider):
+                result = await client.complete(
+                    model="openai/gpt-6.2-sol", messages=messages
+                )
+
+            self.assertEqual(result.content, "ok")
+            self.assertEqual(provider.await_count, 2)
+            self.assertFalse(client._openai_explicit_cache_breakpoints)
+            fallback_request = provider.await_args_list[1].kwargs
+            self.assertEqual(
+                fallback_request["messages"][0]["content"],
+                "stable agent instructions",
+            )
+            self.assertNotIn("prompt_cache_options", fallback_request)
+            self.assertTrue(fallback_request["prompt_cache_key"])
 
 
 if __name__ == "__main__":

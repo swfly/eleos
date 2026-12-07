@@ -90,10 +90,22 @@ def test_search_bounds_a_huge_matching_line_around_the_match() -> None:
         assert "b" * 1_000 not in result
 
 
-def test_search_enforces_one_total_character_budget() -> None:
+def test_paged_read_preserves_whitespace_and_handles_utf16_log() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        for index in range(50):
+        (root / "trace.log").write_text("first\nmarker  \nend", encoding="utf-16")
+        manager = SourceManager(root)
+        assert manager.read_file("trace.log", offset=1, limit=1) == "2: marker  "
+        assert "3 lines total" in manager.read_file("trace.log", offset=10, limit=1)
+        assert "3 lines total" in manager.read_file("trace.log", offset=10**30, limit=1)
+
+
+def test_search_enforces_one_total_character_budget() -> None:
+    from eleos.core.source_manager import _MAX_SEARCH_CHARS
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for index in range(80):
             (root / f"match-{index:02d}.txt").write_text(
                 f"prefix-{index} " + "x" * 300 + " target-value",
                 encoding="utf-8",
@@ -101,7 +113,7 @@ def test_search_enforces_one_total_character_budget() -> None:
 
         result = SourceManager(root).search("target-value")
 
-        assert len(result) <= 4_100
+        assert len(result) <= _MAX_SEARCH_CHARS + 100
         assert "truncated by character budget" in result
 
 
@@ -117,3 +129,51 @@ def test_search_file_pattern_filters_candidates_during_enumeration() -> None:
 
         assert "source.cpp" in result
         assert "large.log" not in result
+
+
+def test_edit_file_batch_edits_apply_and_rollback_atomically() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from eleos.core.conversation import ToolCall
+    from eleos.core.tools import ToolExecutor
+    from eleos.verifier.checker import Checker
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "app.cpp"
+            target.write_text("int a = 1;\nint b = 2;\n", encoding="utf-8")
+            manager = SourceManager(root)
+            manager.begin_branch("batch")
+            executor = ToolExecutor(manager, SimpleNamespace(), Checker())
+
+            ok = await executor.execute(ToolCall(
+                id="b1",
+                name="edit_file",
+                arguments={
+                    "path": "app.cpp",
+                    "edits": [
+                        {"search": "int a = 1;", "replace": "int a = 10;"},
+                        {"search": "int b = 2;", "replace": "int b = 20;"},
+                    ],
+                },
+            ))
+            assert ok == "OK"
+            assert target.read_text(encoding="utf-8") == "int a = 10;\nint b = 20;\n"
+
+            fail = await executor.execute(ToolCall(
+                id="b2",
+                name="edit_file",
+                arguments={
+                    "path": "app.cpp",
+                    "edits": [
+                        {"search": "int a = 10;", "replace": "int a = 100;"},
+                        {"search": "int missing = 0;", "replace": "int missing = 1;"},
+                    ],
+                },
+            ))
+            assert fail.startswith("Error:")
+            # Atomic rollback: first edit in failing batch must not persist.
+            assert target.read_text(encoding="utf-8") == "int a = 10;\nint b = 20;\n"
+
+    asyncio.run(scenario())

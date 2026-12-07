@@ -145,7 +145,7 @@ class CommandBenchmark:
         if measurement.fresh_output_paths:
             try:
                 freshness_before = await asyncio.to_thread(
-                    self._snapshot_output_paths, measurement.fresh_output_paths
+                    snapshot_output_paths, self.root, measurement.fresh_output_paths
                 )
             except OSError as error:
                 return finish(RunResult(
@@ -235,14 +235,14 @@ class CommandBenchmark:
         if measurement.fresh_output_paths:
             try:
                 freshness_after = await asyncio.to_thread(
-                    self._snapshot_output_paths, measurement.fresh_output_paths
+                    snapshot_output_paths, self.root, measurement.fresh_output_paths
                 )
             except OSError as error:
                 freshness_after = {}
                 freshness_error = f"{type(error).__name__}: {error}"
             else:
                 freshness_error = ""
-            changed = self._changed_output_entries(freshness_before, freshness_after)
+            changed = changed_output_entries(freshness_before, freshness_after)
             if freshness_error or not changed:
                 prefix = "[repair evidence probe failed]\n" if timed_failure else ""
                 detail = (
@@ -483,61 +483,6 @@ class CommandBenchmark:
             + f"\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}\n"
         )
 
-    def _snapshot_output_paths(
-        self,
-        raw_paths: tuple[str, ...],
-    ) -> dict[str, dict[str, tuple[object, ...]]]:
-        snapshots: dict[str, dict[str, tuple[object, ...]]] = {}
-        max_entries = 20_000
-        for raw_path in raw_paths:
-            root = Path(raw_path)
-            if not root.is_absolute():
-                root = self.root / root
-            entries: dict[str, tuple[object, ...]] = {}
-            if not root.exists() and not root.is_symlink():
-                snapshots[raw_path] = entries
-                continue
-            pending: deque[tuple[Path, str]] = deque(((root, "."),))
-            scanned_entries = 0
-            while pending:
-                path, relative = pending.popleft()
-                scanned_entries += 1
-                if scanned_entries > max_entries:
-                    raise OSError(
-                        f"output path {raw_path!r} exceeds the {max_entries}-entry "
-                        "freshness snapshot limit; declare a narrower path"
-                    )
-                stat_result = path.lstat()
-                if path.is_symlink():
-                    entries[relative] = ("symlink", os.readlink(path))
-                elif path.is_file():
-                    entries[relative] = (
-                        "file", stat_result.st_size, stat_result.st_mtime_ns
-                    )
-                elif path.is_dir():
-                    with os.scandir(path) as iterator:
-                        children = sorted(iterator, key=lambda item: item.name)
-                    for child in children:
-                        child_relative = (
-                            child.name if relative == "." else f"{relative}/{child.name}"
-                        )
-                        pending.append((Path(child.path), child_relative))
-            snapshots[raw_path] = entries
-        return snapshots
-
-    @staticmethod
-    def _changed_output_entries(
-        before: dict[str, dict[str, tuple[object, ...]]],
-        after: dict[str, dict[str, tuple[object, ...]]],
-    ) -> list[str]:
-        changed: list[str] = []
-        for root, entries in after.items():
-            previous = before.get(root, {})
-            for relative, fingerprint in entries.items():
-                if previous.get(relative) != fingerprint:
-                    changed.append(root if relative == "." else f"{root}/{relative}")
-        return changed
-
     @staticmethod
     def _remove_reset_path(path: Path) -> None:
         try:
@@ -548,6 +493,59 @@ class CommandBenchmark:
             shutil.rmtree(path)
         else:
             path.unlink()
+
+
+def snapshot_output_paths(
+    project_root: Path, raw_paths: tuple[str, ...],
+) -> dict[str, dict[str, tuple[object, ...]]]:
+    snapshots: dict[str, dict[str, tuple[object, ...]]] = {}
+    max_entries = 20_000
+    for raw_path in raw_paths:
+        root = project_root / raw_path
+        entries: dict[str, tuple[object, ...]] = {}
+        if not root.exists() and not root.is_symlink():
+            snapshots[raw_path] = entries
+            continue
+        pending: deque[tuple[Path, str]] = deque(((root, "."),))
+        scanned_entries = 0
+        while pending:
+            path, relative = pending.popleft()
+            scanned_entries += 1
+            if scanned_entries > max_entries:
+                raise OSError(
+                    f"output path {raw_path!r} exceeds the {max_entries}-entry "
+                    "freshness snapshot limit; declare a narrower path"
+                )
+            stat_result = path.lstat()
+            if path.is_symlink():
+                entries[relative] = ("symlink", os.readlink(path))
+            elif path.is_file():
+                entries[relative] = (
+                    "file", stat_result.st_size, stat_result.st_mtime_ns
+                )
+            elif path.is_dir():
+                with os.scandir(path) as iterator:
+                    children = sorted(iterator, key=lambda item: item.name)
+                for child in children:
+                    child_relative = (
+                        child.name if relative == "." else f"{relative}/{child.name}"
+                    )
+                    pending.append((Path(child.path), child_relative))
+        snapshots[raw_path] = entries
+    return snapshots
+
+
+def changed_output_entries(
+    before: dict[str, dict[str, tuple[object, ...]]],
+    after: dict[str, dict[str, tuple[object, ...]]],
+) -> list[str]:
+    changed: list[str] = []
+    for root, entries in after.items():
+        previous = before.get(root, {})
+        for relative, fingerprint in entries.items():
+            if previous.get(relative) != fingerprint:
+                changed.append(root if relative == "." else f"{root}/{relative}")
+    return changed
 
 
 def result_assertion_failures(
